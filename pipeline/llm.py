@@ -67,6 +67,8 @@ class OpenAICompatClient(LLMClient):
         self.cfg = cfg
         # 优先用页面/配置里填入的 key，其次回退到环境变量
         self.api_key = getattr(cfg, "api_key", "") or os.environ.get(cfg.api_key_env, "")
+        # 默认请求不变；只在网关明确拒绝 max_tokens 时切到新版参数，后续步骤复用。
+        self._token_limit_field = "max_tokens"
 
     def chat(self, messages, **kw):
         payload = {
@@ -78,7 +80,7 @@ class OpenAICompatClient(LLMClient):
         # 故显式给足；默认 16000。注意：预算给太大时某些网关会因生成时间过长而 504。
         max_tokens = int(os.environ.get("ALE_LLM_MAX_TOKENS", "16000"))
         if max_tokens > 0:
-            payload["max_tokens"] = max_tokens
+            payload[self._token_limit_field] = max_tokens
         # 不少「始终思考」型模型不支持关闭思考，但认 reasoning_effort（flat 字段，如 low/high/max）。
         # 不降档则推理占满 token 预算 → content 返空；设 low 可让它尽快收束、把答案写进 content。
         effort = os.environ.get("ALE_LLM_REASONING_EFFORT", "").strip()
@@ -91,11 +93,6 @@ class OpenAICompatClient(LLMClient):
         if stream:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            self.cfg.api_base.rstrip("/") + "/chat/completions", data=body,
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + self.api_key})
         ctx = _ssl_context(getattr(self.cfg, "verify_ssl", True))
         # 网关偶发 connection reset / 超时，自动重试几次（指数退避）。
         # 超时给到 900s：盲解一条真实任务的输出动辄两万多 completion token，
@@ -103,7 +100,13 @@ class OpenAICompatClient(LLMClient):
         attempts = int(os.environ.get("ALE_LLM_RETRIES", "3"))
         timeout = int(os.environ.get("ALE_LLM_TIMEOUT", "900"))
         last = None
-        for i in range(attempts):
+        i = 0
+        while i < attempts:
+            req = urllib.request.Request(
+                self.cfg.api_base.rstrip("/") + "/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + self.api_key})
             try:
                 t0 = time.time()
                 with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
@@ -123,13 +126,21 @@ class OpenAICompatClient(LLMClient):
                     model=data.get("model", self.cfg.model),
                     finish_reason=choice.get("finish_reason", ""),
                     reasoning_tokens=detail.get("reasoning_tokens", 0),
-                    raw={"request": {k: payload.get(k) for k in
-                                     ("model", "max_tokens", "reasoning_effort", "temperature", "stream")},
+                    raw={"request": {**{k: payload.get(k) for k in
+                                      ("model", "max_tokens", "reasoning_effort", "temperature", "stream")},
+                                     **({"max_completion_tokens": payload["max_completion_tokens"]}
+                                        if "max_completion_tokens" in payload else {})},
                          "attempt": i + 1, "elapsed_s": round(time.time() - t0, 2),
                          "usage": usage, "finish_reason": choice.get("finish_reason"),
                          "headers": headers, "stream": data.get("_stream")})
             except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, ValueError) as e:
                 last = e
+                if "max_tokens" in payload and _requires_completion_tokens(e):
+                    # 参数协商不是测量故障重试，不消耗 retries；预算数值、effort、考法均不变。
+                    # 一次 chat 最多切换一次，不因其他 400 猜参数或偷偷关思考。
+                    payload["max_completion_tokens"] = payload.pop("max_tokens")
+                    self._token_limit_field = "max_completion_tokens"
+                    continue
                 if i < attempts - 1:
                     wait = 1.5 * (i + 1)
                     # 429 限流：短退避没用，认 Retry-After 头，否则指数退避（封顶 60s）
@@ -137,7 +148,22 @@ class OpenAICompatClient(LLMClient):
                         ra = e.headers.get("Retry-After") if e.headers else None
                         wait = float(ra) if (ra and ra.isdigit()) else min(60.0, 8.0 * (2 ** i))
                     time.sleep(wait)
+                i += 1
         raise RuntimeError("网关请求失败（重试 %d 次仍失败）：%s" % (attempts, last))
+
+
+def _requires_completion_tokens(error):
+    """只接受网关明确指示的 max_tokens → max_completion_tokens 协商。"""
+    if not isinstance(error, urllib.error.HTTPError) or error.code != 400:
+        return False
+    try:
+        detail = json.loads(error.read()).get("error") or {}
+        message = str(detail.get("message", "")).lower()
+        return (detail.get("param") == "max_tokens"
+                and "max_completion_tokens" in message
+                and ("not supported" in message or "unsupported" in message))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
 
 
 _DROP_HEADERS = ("set-cookie", "authorization", "cookie")

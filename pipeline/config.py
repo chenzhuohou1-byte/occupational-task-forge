@@ -48,7 +48,8 @@ class LLMConfig:
     # 页面填入的 key 直接存这里（优先于环境变量）；仅在本进程内存，不落盘
     api_key: str = os.environ.get("ALE_LLM_API_KEY", "")
     verify_ssl: bool = os.environ.get("ALE_LLM_VERIFY_SSL", "1") != "0"
-    temperature: float = 0.2
+    # 某些 GPT 推理模型只允许默认温度 1；显式配置，不能暗中改变测量采样口径。
+    temperature: float = float(os.environ.get("ALE_LLM_TEMPERATURE", "0.2"))
 
 
 @dataclass
