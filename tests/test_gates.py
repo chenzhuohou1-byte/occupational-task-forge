@@ -209,10 +209,28 @@ def test_rulers():
                                md("gpt-6.1-sol", 0.5, n=10, at="2026-11-01")])
         check((ok, t) == (True, "L2") and d["前沿档"]["前沿档版本"] == "frontier-test",
               "新旧前沿档并存 → 用现行那个（哪怕旧的那条更新）")
+        ok, t, src, d = tier_of([md("GPT-6.1-SOL", 0.2, n=10, at="2026-11-01")])
+        check((ok, t, src) == (True, "L3", "实测") and d["前沿档"]["前沿档版本"] == "frontier-test",
+              "登记后认可此前 GPT 测量（大小写匹配、不要求重跑、只有前沿档也可定级）")
+        ok, t, src, d = tier_of([md(FRONT, 0.0, n=10), md("gpt-6.1-sol", 0.0, n=3)])
+        check((ok, t, src) == (True, "L4", "推定") and d["前沿档"]["前沿档版本"] == "frontier-test",
+              "新版不足10跑 → 推定，不挑旧版10跑冒充新版实测")
+        ok, t, src, d = tier_of([md(FRONT, 0.0, n=10, sv="1.1"),
+                                 md("gpt-6.1-sol", 0.5, n=10, sv="1.0")], sv="1.1")
+        check((ok, t, src) == (True, "L4", "实测") and d["前沿档"]["前沿档版本"] == "frontier-v1",
+              "GPT判分器版本失效 → 仍认可当前版本Sonnet，不改写旧测量")
+        ok, t, _, d = tier_of([md(GLM, 0.0), md("gpt-6.2-other", 0.0, n=10)])
+        check((ok, t) == (True, "L3+") and "缺" in d["前沿档"],
+              "登记一个GPT不等于放开整个系列：其他型号仍不参与定级")
         ok, t, _, d = tier_of([md(FRONT, 0.0, n=10, sv="1.0")], sv="1.1")
         check((ok, t) == (False, None) and "改版" in str(d), "前沿档缺测时报「改版」而不是「未测」")
     finally:
         qc.FRONTIER_RULERS = saved
+
+    # 2026-12-02 登记 frontier-v2：现行前沿档就是它，v1 必须还在、可回退
+    ids = [r["id"] for r in qc.FRONTIER_RULERS]
+    check(ids[-2:] == ["frontier-v1", "frontier-v2"] and qc.FRONTIER_MODEL == "gpt-6.1-sol",
+          "现行前沿档是 frontier-v2=gpt-6.1-sol，frontier-v1 保留供老题回退")
 
 
 def test_purpose():

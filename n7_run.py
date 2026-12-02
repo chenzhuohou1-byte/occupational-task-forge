@@ -66,6 +66,20 @@ def tier_hint(tier, full_pass, n_runs):
     return "→ %s（ALE 刻度：≤10%% L4 / ≤30%% L3 / >30%% L2）%s" % (t, short), t
 
 
+def frontier_model_notice(model):
+    """现行模型无需提示；登记过的旧版照认，只有未登记型号不参与定级。"""
+    name = str(model or "").lower()
+    current = qc.FRONTIER_RULERS[-1]
+    if name == current["model"]:
+        return ""
+    registered = next((r for r in reversed(qc.FRONTIER_RULERS) if name == r["model"]), None)
+    if registered:
+        return ("ℹ️  %s 已登记为 %s，qc 仍认可；同题有现行 %s 测量时优先现行版"
+                % (model, registered["id"], current["model"]))
+    return ("⚠️  %s 未登记为前沿档（现行 %s）：测量照记，但 qc 不拿它定级"
+            % (model, current["model"]))
+
+
 def resolve_task(cfg, ident):
     """ident 可以是 task_id、或相对/绝对任务目录路径。
 
@@ -94,6 +108,24 @@ def resolve_task(cfg, ident):
                  % (ident, len(hits), "\n".join("  - %s  %s" % (t.task_id, t.dir) for t in hits)))
     ids = "\n".join("  - %s" % t.task_id for t in found)
     sys.exit("找不到任务 %r。可选：\n%s" % (ident, ids))
+
+
+def _frontier_model_notice_selftest():
+    saved = qc.FRONTIER_RULERS
+    qc.FRONTIER_RULERS = (
+        {"id": "frontier-v1", "since": "2026-10-16", "model": "claude sonnet 5.5"},
+        {"id": "frontier-test", "since": "2026-12-02", "model": "gpt-6.1-sol"},
+    )
+    try:
+        assert frontier_model_notice("GPT-6.1-SOL") == ""
+        old = frontier_model_notice("Claude Sonnet 5.5")
+        assert old.startswith("ℹ️") and "仍认可" in old and "frontier-v1" in old
+        assert "不拿它定级" not in old
+        assert frontier_model_notice("Claude Sonnet 5.6").startswith("⚠️")
+        assert frontier_model_notice("gpt-6.2-other").startswith("⚠️")
+    finally:
+        qc.FRONTIER_RULERS = saved
+    print("[selftest] 前沿档提示：新版优先、已登记旧版仍认可、未登记型号不算", file=sys.stderr)
 
 
 def _tier_hint_selftest():
@@ -585,6 +617,7 @@ def main():
         _resolve_selftest(cfg)
         _scorer_version_selftest()
         _tier_hint_selftest()
+        _frontier_model_notice_selftest()
         _preflight_selftest()
         _resume_selftest()
         _collect_selftest()
@@ -637,6 +670,8 @@ def main():
             "budget": {"maxSteps": 1 if mode == "blind" else max_steps,
                        "maxTokens": int(os.environ.get("ALE_LLM_MAX_TOKENS", "16000")),
                        "reasoningEffort": os.environ.get("ALE_LLM_REASONING_EFFORT", "") or None,
+                       **({"temperature": cfg.llm.temperature}
+                          if "ALE_LLM_TEMPERATURE" in os.environ else {}),
                        # 附件单文件读取上限也是「换了就不可比」的一项（§6.4）：材料被截断过
                        # 和材料完整，对考生是两道题。不记下来，两条测量就没法对照。
                        "inputLimit": agentsolve.PAGE_CHARS if (mode == "agent" and tools in ("python", "engine", "vision"))
@@ -734,14 +769,15 @@ def main():
               % (tier, full_pass, n_ok, hint), file=sys.stderr)
     elif tier and tier not in TIERS:
         print("⚠️  N7_TIER=%r 不认识，只认 便宜档/前沿档" % tier, file=sys.stderr)
-    # 契约 §6.3.1：便宜档名单里任选、前沿档只认现行那一个；不在名单里的测量照记，但 qc 不拿它定级
+    # 契约 §6.3.1：便宜档名单任选；前沿档新版优先，已登记的旧版仍可用于定级。
     m = str(entry.get("model", "")).lower()
     if tier == "便宜档" and m not in qc.CHEAP_MODELS:
         print("⚠️  %s 不在便宜档名单 %s 里：测量照记，但 qc 不拿它定级"
               % (entry.get("model"), sorted(qc.CHEAP_MODELS)), file=sys.stderr)
-    elif tier == "前沿档" and m != qc.FRONTIER_MODEL:
-        print("⚠️  %s 不是现行前沿档（%s）：测量照记，但 qc 不拿它定级"
-              % (entry.get("model"), qc.FRONTIER_MODEL), file=sys.stderr)
+    elif tier == "前沿档":
+        notice = frontier_model_notice(entry.get("model"))
+        if notice:
+            print(notice, file=sys.stderr)
 
     if out:
         _flush(False, report)

@@ -24,6 +24,9 @@ CHEAP_MODELS = {                        # measuredDifficulty.model 的小写形�
 }
 FRONTIER_RULERS = (
     {"id": "frontier-v1", "since": "2026-10-16", "model": "claude sonnet 5.5"},
+    # 2026-12-02 追加：网关侧 Sonnet 5.5 长期不可用，前沿档换 GPT。
+    # 锚点对齐数据与快照见交付目录 标尺快照/frontier-v1_c9faf043.fullqc.json。
+    {"id": "frontier-v2", "since": "2026-12-02", "model": "gpt-6.1-sol"},
 )
 FRONTIER_MODEL = FRONTIER_RULERS[-1]["model"]   # 现行前沿档（网关实收名），新测量一律用它
 L1_FLOOR = 2.0 / 3 - 1e-9               # 便宜档满分率 ≥ 2/3 → L1（便宜档只用来切这一刀）
