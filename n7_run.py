@@ -67,17 +67,36 @@ def tier_hint(tier, full_pass, n_runs):
 
 
 def frontier_model_notice(model):
-    """现行模型无需提示；登记过的旧版照认，只有未登记型号不参与定级。"""
+    """现行模型无需提示；登记过的旧版照认，只有未登记型号不参与定级。
+    `aliases` 是同一后端模型的网关计费别名，按登记名同等对待（见 qc.FRONTIER_RULERS 注释）。"""
     name = str(model or "").lower()
+
+    def _hit(r):
+        return name == r["model"] or name in {str(a).lower() for a in r.get("aliases") or ()}
+
     current = qc.FRONTIER_RULERS[-1]
-    if name == current["model"]:
+    if _hit(current):
         return ""
-    registered = next((r for r in reversed(qc.FRONTIER_RULERS) if name == r["model"]), None)
+    registered = next((r for r in reversed(qc.FRONTIER_RULERS) if _hit(r)), None)
     if registered:
         return ("ℹ️  %s 已登记为 %s，qc 仍认可；同题有现行 %s 测量时优先现行版"
                 % (model, registered["id"], current["model"]))
     return ("⚠️  %s 未登记为前沿档（现行 %s）：测量照记，但 qc 不拿它定级"
             % (model, current["model"]))
+
+
+def canonical_model(model):
+    """网关别名 → 登记名；认不出就原样返回。
+
+    卡上 `measuredDifficulty.model` 的作用是「和哪条标尺比对」，不是「走了网关哪条计费路由」：
+    写登记名，任何一版框架都认得；别名只在我们的网关里存在，写进去会让拿旧框架的人
+    对不上标尺、把一次有效测量当成「未测」。原始名字另存 `gatewayModel`，要追计费路由能追到。
+    """
+    name = str(model or "").lower()
+    for r in reversed(qc.FRONTIER_RULERS):
+        if name in {str(a).lower() for a in r.get("aliases") or ()}:
+            return r["model"]
+    return model
 
 
 def resolve_task(cfg, ident):
@@ -114,18 +133,28 @@ def _frontier_model_notice_selftest():
     saved = qc.FRONTIER_RULERS
     qc.FRONTIER_RULERS = (
         {"id": "frontier-v1", "since": "2026-10-16", "model": "claude sonnet 5.5"},
-        {"id": "frontier-test", "since": "2026-12-02", "model": "gpt-6.1-sol"},
+        {"id": "frontier-test", "since": "2026-12-02", "model": "gpt-6.1-sol",
+         "aliases": ("gpt-6.1-sol-满血版",)},
     )
     try:
         assert frontier_model_notice("GPT-6.1-SOL") == ""
+        # 别名与登记名同一档：不报警、不提示「未登记」
+        assert frontier_model_notice("gpt-6.1-sol-满血版") == ""
         old = frontier_model_notice("Claude Sonnet 5.5")
         assert old.startswith("ℹ️") and "仍认可" in old and "frontier-v1" in old
         assert "不拿它定级" not in old
         assert frontier_model_notice("Claude Sonnet 5.6").startswith("⚠️")
         assert frontier_model_notice("gpt-6.2-other").startswith("⚠️")
+        # 登记别名不放开整个系列；非别名原样保留
+        assert canonical_model("gpt-6.1-sol-满血版") == "gpt-6.1-sol"
+        assert canonical_model("GPT-6.1-SOL-满血版") == "gpt-6.1-sol"
+        assert canonical_model("gpt-6.1-sol") == "gpt-6.1-sol"
+        assert canonical_model("claude sonnet 5.5") == "claude sonnet 5.5"
+        assert canonical_model("gpt-6.2-other") == "gpt-6.2-other"
     finally:
         qc.FRONTIER_RULERS = saved
-    print("[selftest] 前沿档提示：新版优先、已登记旧版仍认可、未登记型号不算", file=sys.stderr)
+    print("[selftest] 前沿档提示：新版优先、已登记旧版仍认可、别名同档不报警、未登记型号不算",
+          file=sys.stderr)
 
 
 def _tier_hint_selftest():
@@ -664,7 +693,11 @@ def main():
         n_ok = len(runs)
         scores = [r["score"] for r in runs]
         return {
-            "model": cfg.llm.model,
+            # 记登记名（别名归一），原始名字只在与登记名不同时记进 gatewayModel：
+            # 卡上的 model 要跨框架版本可读，网关计费路由是内部细节
+            "model": canonical_model(cfg.llm.model),
+            **({"gatewayModel": cfg.llm.model}
+               if canonical_model(cfg.llm.model) != cfg.llm.model else {}),
             # 换工具数字就不可比（§6.2）：单发盲解 vs 多步带文件工具是两种考法
             "toolset": "single-shot-blind" if mode == "blind" else agentsolve.TOOLSETS[tools],
             "budget": {"maxSteps": 1 if mode == "blind" else max_steps,

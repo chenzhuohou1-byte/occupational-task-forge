@@ -26,7 +26,11 @@ FRONTIER_RULERS = (
     {"id": "frontier-v1", "since": "2026-10-16", "model": "claude sonnet 5.5"},
     # 2026-12-02 追加：网关侧 Sonnet 5.5 长期不可用，前沿档换 GPT。
     # 锚点对齐数据与快照见交付目录 标尺快照/frontier-v1_c9faf043.fullqc.json。
-    {"id": "frontier-v2", "since": "2026-12-02", "model": "gpt-6.1-sol"},
+    # `aliases`：同一后端模型在网关上的另一个计费别名。2026-12-03 实测两个名字
+    # 都回 `model=gpt-6.1-sol-2026-09-29`、同一 token 用量，属于同一模型的两条路由；
+    # 只显式登记别名、不放开整个系列（gpt-6.2 等仍不认）。
+    {"id": "frontier-v2", "since": "2026-12-02", "model": "gpt-6.1-sol",
+     "aliases": ("gpt-6.1-sol-满血版",)},
 )
 FRONTIER_MODEL = FRONTIER_RULERS[-1]["model"]   # 现行前沿档（网关实收名），新测量一律用它
 L1_FLOOR = 2.0 / 3 - 1e-9               # 便宜档满分率 ≥ 2/3 → L1（便宜档只用来切这一刀）
@@ -673,13 +677,15 @@ def _first_specific(whys):
 
 def _frontier_run(md, cur_ver, prefer=None):
     """按现行前沿档 → 旧前沿档的顺序找测量，返回 (条目, 缺的原因, 版本 id)。
-    现行前沿档有测量就用它；没有才退到旧的（老题保留旧前沿档的级别，§6.3.1）。"""
+    现行前沿档有测量就用它；没有才退到旧的（老题保留旧前沿档的级别，§6.3.1）。
+    同一档下先认登记名、再认显式登记的网关别名——两条路由实测是同一个后端模型。"""
     whys = []
     for r in reversed(FRONTIER_RULERS):
-        e, why = _latest_agent_run(md, r["model"], cur_ver, prefer)
-        if e:
-            return e, "", r["id"]
-        whys.append(why)
+        for name in (r["model"],) + tuple(r.get("aliases") or ()):
+            e, why = _latest_agent_run(md, str(name).lower(), cur_ver, prefer)
+            if e:
+                return e, "", r["id"]
+            whys.append(why)
     return None, _first_specific(whys), None
 
 
