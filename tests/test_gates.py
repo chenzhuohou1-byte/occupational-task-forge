@@ -200,7 +200,8 @@ def test_rulers():
     check((ok, t) == (False, None), "不在便宜档名单里的模型 → 不参与定级")
 
     saved = qc.FRONTIER_RULERS
-    qc.FRONTIER_RULERS = saved + ({"id": "frontier-test", "since": "2026-11-16", "model": "gpt-6.1-sol"},)
+    qc.FRONTIER_RULERS = saved + ({"id": "frontier-test", "since": "2026-11-16", "model": "gpt-6.1-sol",
+                                   "aliases": ("gpt-6.1-sol-满血版",)},)
     try:
         ok, t, _, d = tier_of([md(GLM, 0.0), md(FRONT, 0.0, n=10)])
         check((ok, t) == (True, "L4") and d["前沿档"]["前沿档版本"] == "frontier-v1",
@@ -212,6 +213,9 @@ def test_rulers():
         ok, t, src, d = tier_of([md("GPT-6.1-SOL", 0.2, n=10, at="2026-11-01")])
         check((ok, t, src) == (True, "L3", "实测") and d["前沿档"]["前沿档版本"] == "frontier-test",
               "登记后认可此前 GPT 测量（大小写匹配、不要求重跑、只有前沿档也可定级）")
+        ok, t, src, d = tier_of([md("gpt-6.1-sol-满血版", 0.2, n=10, at="2026-11-01")])
+        check((ok, t, src) == (True, "L3", "实测") and d["前沿档"]["前沿档版本"] == "frontier-test",
+              "登记名的显式别名（同一后端模型）照认，不单开一档")
         ok, t, src, d = tier_of([md(FRONT, 0.0, n=10), md("gpt-6.1-sol", 0.0, n=3)])
         check((ok, t, src) == (True, "L4", "推定") and d["前沿档"]["前沿档版本"] == "frontier-test",
               "新版不足10跑 → 推定，不挑旧版10跑冒充新版实测")
