@@ -1,0 +1,22 @@
+{
+  "verifiedAt": "2026-12-06",
+  "platform": "linux/arm64",
+  "scope": "Software environment only; no task data or model measurements",
+  "images": {
+    "exp1125-judge:trixie": {
+      "imageId": "sha256:fb95fed36385a9922e8707fa2ce1301f0040409e4fb0f398511154ceb104ec7e",
+      "packages": {"audacity": "3.7.3+dfsg-1", "ffmpeg": "7:7.1.5-0+deb13u1", "musescore3": "3.2.3+dfsg2-19", "python3-qgis": "3.40.6+dfsg-1", "python3-numpy": "1:2.2.4+ds-1"}
+    },
+    "ale-examinee:exp1125-trixie-v1": {
+      "imageId": "sha256:af1a5f9e9756e31b25ea1f468e5352cc977164520e76b93eb87c56366e93e424",
+      "versions": {"Python": "3.13.5", "NumPy": "2.2.4", "SciPy": "1.15.3", "Pandas": "2.2.3", "Pillow": "11.1.0", "Shapely": "2.1.0", "VTK": "9.3.0", "PyQGIS": "3.40.6-Bratislava"}
+    },
+    "ale-examinee:exp1201-office-r-v1": {
+      "imageId": "sha256:d0076ea43054267cb5687e4aa2cbcc5e5b13a2688a01380f677c983ca3e18998",
+      "verificationSource": "Locally built equivalent software bundle; isolated non-root/read-only/no-network probes passed",
+      "versions": {"R": "4.5.0", "qcc": "2.7", "survival": "3.8.3", "LibreOffice": "26.8.3.1", "openpyxl": "3.1.5", "python-docx": "1.2.0"},
+      "qccSourceSha256": "ff139a046e6b139ac25537b69be24e0ff32d6a39db6c941d1d02b4710f378251"
+    }
+  },
+  "notes": ["Local image IDs are provenance, not registry manifest digests", "Software updates require new tags and validation", "No claim of Linux/amd64 validation"]
+}

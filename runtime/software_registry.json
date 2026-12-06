@@ -40,7 +40,10 @@
     "bench-neuro:v1": "runtime/bench-neuro/Dockerfile（神经/生理信号方向 5.1/5.2 EEG·MEG·神经影像、4.1 ECG/生理信号；python:3.11-slim + wfdb/mne/nibabel/nilearn + numpy/scipy/pandas/scikit-learn 全量钉版，考生真调）",
     "bench-audio:py3.12-v1": "runtime/bench-audio/Dockerfile（基于已登记的科学镜像，固定 SoundFile 及其依赖）",
     "bench-qiskit:1.2.4-py312-v1": "runtime/bench-qiskit/Dockerfile（Qiskit 1.2.4、NumPy 和 SciPy，固定依赖）",
-    "bench-stim:1.15.0-py312-amd64-v1": "runtime/bench-stim/Dockerfile（Stim 1.15.0，按 linux/amd64 构建）"
+    "bench-stim:1.15.0-py312-amd64-v1": "runtime/bench-stim/Dockerfile（Stim 1.15.0，按 linux/amd64 构建）",
+    "exp1125-judge:trixie": "runtime/expert-media/Dockerfile.judge（离线 Audacity/FFmpeg/MuseScore/PyQGIS；已验 linux/arm64，版本与本地镜像ID见 runtime/expert-media/verified-images.json）",
+    "ale-examinee:exp1125-trixie-v1": "runtime/expert-media/Dockerfile.examinee（叠在判分镜像上，增加 Python/VTK/SciPy/Pandas；无题目数据）",
+    "ale-examinee:exp1201-office-r-v1": "runtime/examinee-office-r/Dockerfile（R4.5.0/qcc2.7/MASS/survival、Calc26.8.3.1/UNO、固定 OfficePy；已验 linux/arm64）"
   },
   "imageSoftware": {
     "ale-examinee:cellprofiler-4.2.8": [
@@ -78,6 +81,15 @@
     ],
     "bench-stim:1.15.0-py312-amd64-v1": [
       "stim"
+    ],
+    "exp1125-judge:trixie": [
+      "audacity", "ffmpeg", "ffprobe", "musescore", "musescore3", "pyqgis", "xvfb", "xdotool"
+    ],
+    "ale-examinee:exp1125-trixie-v1": [
+      "audacity", "ffmpeg", "ffprobe", "musescore", "musescore3", "pyqgis", "xvfb", "xdotool", "vtk", "numpy", "scipy", "pandas", "pillow", "shapely"
+    ],
+    "ale-examinee:exp1201-office-r-v1": [
+      "audacity", "ffmpeg", "ffprobe", "musescore", "musescore3", "pyqgis", "xvfb", "xdotool", "vtk", "numpy", "scipy", "pandas", "pillow", "shapely", "r", "rscript", "qcc", "mass", "survival", "libreoffice", "calc", "soffice", "uno", "openpyxl", "python-docx", "docx", "et-xmlfile", "et_xmlfile", "typing-extensions"
     ]
   }
 }
