@@ -1,0 +1,86 @@
+{
+  "image": "ale-examinee:exp1201-qgis-v1",
+  "imageId": "sha256:6c3fe96477ede9fe5a9b06d1f6d1671bf0454dd151a4dd7e2d59458b6f501987",
+  "platform": "linux/arm64",
+  "unvalidatedPlatforms": ["linux/amd64"],
+  "baseImage": "ale-examinee:exp1201-office-r-v1",
+  "baseImageId": "sha256:cebcf2d65bb140c6878d6127eb561c61964337aa9f544826aa22636ad520d33f",
+  "retaggedFrom": "ale-examinee:exp1201-qgis-candidate-v1",
+  "imageModifiedByRetag": false,
+  "buildProvenanceLabel": "qgis-3.40.6-desktop-candidate-not-registered",
+  "verifiedDate": "2026-12-07",
+  "packages": {
+    "qgis": "3.40.6+dfsg-1",
+    "qgis-common": "3.40.6+dfsg-1",
+    "qgis-providers": "3.40.6+dfsg-1",
+    "python3-qgis": "3.40.6+dfsg-1",
+    "python3-packaging": "25.0-1",
+    "python3-certifi": "2025.1.31+ds-1",
+    "xvfb": "2:21.1.16-1.3+deb13u4",
+    "xauth": "1:1.1.2-1.1"
+  },
+  "versions": {
+    "PythonInterpreter": "3.13.5",
+    "QGISDesktop": "3.40.6-Bratislava",
+    "qgis_process": "3.40.6-Bratislava",
+    "PyQGIS": "3.40.6-Bratislava",
+    "geopandas": "1.1.1",
+    "pyogrio": "0.13.0",
+    "GDAL_pyogrio": "3.12.4",
+    "GDAL_QGIS": "3.10.3",
+    "numpy": "2.2.4",
+    "pandas": "2.2.3",
+    "shapely": "2.1.0",
+    "pyproj": "3.7.1",
+    "packaging": "25.0",
+    "certifi": "2025.01.31"
+  },
+  "wheelSha256": {
+    "geopandas==1.1.1": "589e61aaf39b19828843df16cb90234e72897e2579be236f10eee0d052ad98e8",
+    "pyogrio==0.13.0": "680842c88b5e678125edd13b15f7187ff3ce7630cadef538887edd3cbe801287"
+  },
+  "imageBuildSourceSha256": {
+    "Dockerfile.qgis3406.candidate": "60c2e9f293b4a4cf2959efe5dce0ac9b5657c0ed323905d673eff031119fe933",
+    "requirements-gis-arm64.txt": "e12f04cc9b470c08d6cc603d03364ad5261cd705960671a93869eb4160dc4e30",
+    "verify_qgis_dependencies.py": "2c55964a648d8df4e7bad37bdca49a7d4ce2b7aa0d916500a6f3979aadb9e21a",
+    "qgis_desktop_smoke.py": "18ae00e9b6fccf5dee040daab228009fe2f1a510b0d27b5515ba1efb6c3fdbe6"
+  },
+  "registeredSourceSha256": {
+    "Dockerfile": "1dc981025323acd707cb956417cad4056f0f8a50af3effab81b894dce35dd053",
+    "README.md": "65befb34408b16bf56afe4e8ef694f0f41a8c55577090c54fb30ecb5bd4abdc7",
+    "qgis_desktop_smoke.py": "8d1613933259f63cedd36d382ef17bac5d7e86acf2148d61a9eeec8cd66aa6ed",
+    "requirements-gis-arm64.txt": "e12f04cc9b470c08d6cc603d03364ad5261cd705960671a93869eb4160dc4e30",
+    "smoke.py": "88e7371749b8fa4503024cf69ff4ffc170ccc87b6ccf0138f5aadfd73fdb7752",
+    "verify_qgis_dependencies.py": "0ac310b79a868e9e836607766ff3209603811d5b946915bbc54200710a1e3a45"
+  },
+  "sourceNotes": "The fixed image was retagged, not rebuilt. Software installation steps are preserved. Registered comments and toy acceptance scripts were refined; smoke.py mounts these committed scripts read-only instead of running older embedded smoke scripts.",
+  "acceptance": {
+    "syntheticDataOnly": true,
+    "network": "none",
+    "nonRootUser": "host UID/GID matched",
+    "outputMount": "persistent host bind at /results, not tmpfs",
+    "displayBootstrap": "direct Xvfb with local socket readiness; no xvfb-run handshake intervention",
+    "CLIExitCode": 0,
+    "desktopExitCode": 0,
+    "actualDesktopWindowVisible": true,
+    "nativeDesktopSpatialJoin": "one expected toy point in EPSG:4269",
+    "qgisProcessSpatialJoinAndSave": true,
+    "GeoPackageRoundtrip": true,
+    "persistentGeoPackageAndProjectSave": true,
+    "normalSaveConfirmation": true,
+    "exitMethod": "native desktop Exit action and ordinary Save confirmation",
+    "forcedSuccessfulExit": false,
+    "nonBlockingWarning": "Optional Open Sans installation failed in the isolated desktop; native operations and normal Save/exit passed."
+  },
+  "toyEvidenceSha256": {
+    "acceptance.json": "88e045ba1d93c8c35cb02cfbd95b857ab03fb7c1d4c68958d11c49a6bef53fc8",
+    "dependencies.json": "a08cc7f5379207e3d513562a8a779c73dbd3fd2fec4b518c568786ff2a9cac2c",
+    "result.json": "5146a2122873874e64cd47769f430995e96bb6fe0740e079cf6d7bc6ae5b9133",
+    "save-confirm.json": "b09ba11f4eb923ccdea7f13aa9e85f1c048910175fcf949960811426af175d46",
+    "exit-codes.json": "fb15927bd4351450ab898d7f36543175e8e05a2a46f6c21f61a30fbb0b2c8e08",
+    "smoke.qgz": "8a641e907a4ce2eb78ed5bf860fe37e7987f905ce251daca5728d80ebdc795d7",
+    "desktop_join.gpkg": "b3c2b0e68ac86c6f7130bbe57b5064b876ee8ecc2357434689c0d99538cea79a",
+    "desktop_zones.gpkg": "05d89eecd5a5abf863598dfd03a5de75b942ed270af50a7d53447647b4db1b1f",
+    "desktop.png": "1beb6c8373dd0aa660f5c9935707343b8295f2997190b677a615c546f2d07126"
+  }
+}
