@@ -1,0 +1,5 @@
+# Python 3.13 / linux-arm64 only; preserve base-image NumPy/Pandas/Shapely/PyProj.
+# Install with --no-deps --only-binary=:all: --require-hashes into /opt/ale-gispy.
+geopandas==1.1.1 --hash=sha256:589e61aaf39b19828843df16cb90234e72897e2579be236f10eee0d052ad98e8
+# cp311-abi3 wheel supports ordinary CPython 3.11+, including existing 3.13.
+pyogrio==0.13.0 --hash=sha256:680842c88b5e678125edd13b15f7187ff3ce7630cadef538887edd3cbe801287

@@ -2,7 +2,7 @@
 """规模 / 软件两条提示的单元自测（契约 §8.2）。纯本地文件，不触网、不花钱。
 
 为什么要有：这两条是给作者看的提示，错了不会让坏题进库，但会让人对着假警报改题，
-或者让「卡上写了 QGIS、考生环境里根本没有」这种问题继续漏过去。边界（标准库写法、
+或者让「卡上写了软件、考生环境里根本没有」这种问题继续漏过去。边界（标准库写法、
 带版本号的写法、别名、未登记镜像）在真实题库里不一定都碰得到，所以单独写。
 """
 import os
@@ -56,9 +56,26 @@ def main():
                                 {"name": "pandas", "version": "3.0.6"}, "KiCad"]}, d)
     h = realism.software_hint(ok)
     check(h["达标"] and not h["未装"], "标准库写法 / 带版本号 / 别名 pinocchio→pin / 字典写法 / 宿主应用 KiCad 都算已装：%s" % h["未装"])
-    bad = FakeTask({"software": ["Python 3", "QGIS", "tshark"]}, d)
+    bad = FakeTask({"software": ["Python 3", "FreeCAD", "tshark"]}, d)
     h = realism.software_hint(bad)
-    check(not h["达标"] and h["未装"] == ["QGIS", "tshark"], "QGIS/tshark 不在考生环境 → 报出来")
+    check(not h["达标"] and h["未装"] == ["FreeCAD", "tshark"], "FreeCAD/tshark 不在考生环境 → 报出来")
+    qgis_image = "ale-examinee:exp1201-qgis-v1"
+    qgis_software = ["QGIS 3.40.6", "PyQGIS 3.40.6", "qgis_process", "GeoPandas 1.1.1", "pyogrio 0.13.0"]
+    qgis = FakeTask({"software": qgis_software,
+                     "evaluation": {"engine": {"adapter_args": {"image": qgis_image}}}}, d)
+    h = realism.software_hint(qgis)
+    check(h["达标"] and h["已装"] == qgis_software and not h.get("镜像未登记"),
+          "固定 QGIS 镜像、真实桌面/processing CLI/PyQGIS/GIS 包已登记")
+    _, registry = realism._available()
+    check({"qgis", "pyqgis", "qgis_process", "geopandas", "pyogrio"}.issubset(
+              registry["imageSoftware"][qgis_image]), "新增能力登记在实际 QGIS 镜像，而非只有全局包表")
+    check("qgis" not in registry["imageSoftware"]["ale-examinee:exp1201-office-r-v1"] and
+          "qgis_process" not in registry["imageSoftware"]["ale-examinee:exp1201-office-r-v1"],
+          "旧 Office/R 镜像仍只承诺 PyQGIS，不冒充桌面或 processing CLI")
+    unregistered_qgis = FakeTask({"software": qgis_software,
+                                 "evaluation": {"engine": {"adapter_args": {"image": "ale-examinee:exp1201-qgis-v2"}}}}, d)
+    h = realism.software_hint(unregistered_qgis)
+    check(not h["达标"] and h.get("镜像未登记"), "仅放行 QGIS v1 固定镜像，不放开整个系列")
     check(realism.software_hint(FakeTask({}, d))["达标"], "没写 software → 不报")
     img = FakeTask({"software": [], "evaluation": {"engine": {"adapter_args": {"image": "someone-local:v0"}}}}, d)
     h = realism.software_hint(img)

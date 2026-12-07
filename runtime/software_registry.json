@@ -43,7 +43,8 @@
     "bench-stim:1.15.0-py312-amd64-v1": "runtime/bench-stim/Dockerfile（Stim 1.15.0，按 linux/amd64 构建）",
     "exp1125-judge:trixie": "runtime/expert-media/Dockerfile.judge（离线 Audacity/FFmpeg/MuseScore/PyQGIS；已验 linux/arm64，版本与本地镜像ID见 runtime/expert-media/verified-images.json）",
     "ale-examinee:exp1125-trixie-v1": "runtime/expert-media/Dockerfile.examinee（叠在判分镜像上，增加 Python/VTK/SciPy/Pandas；无题目数据）",
-    "ale-examinee:exp1201-office-r-v1": "runtime/examinee-office-r/Dockerfile（R4.5.0/qcc2.7/MASS/survival、Calc26.8.3.1/UNO、固定 OfficePy；已验 linux/arm64）"
+    "ale-examinee:exp1201-office-r-v1": "runtime/examinee-office-r/Dockerfile（R4.5.0/qcc2.7/MASS/survival、Calc26.8.3.1/UNO、固定 OfficePy；已验 linux/arm64）",
+    "ale-examinee:exp1201-qgis-v1": "runtime/examinee-qgis/Dockerfile（真实 QGIS 桌面/PyQGIS/qgis_process 3.40.6、GeoPandas 1.1.1/pyogrio 0.13.0；已验 linux/arm64，持久 GeoPackage/project 保存与正常 Save/退出0；版本/SHA/镜像ID见 runtime/examinee-qgis/verified-images.json）"
   },
   "imageSoftware": {
     "ale-examinee:cellprofiler-4.2.8": [
@@ -90,6 +91,10 @@
     ],
     "ale-examinee:exp1201-office-r-v1": [
       "audacity", "ffmpeg", "ffprobe", "musescore", "musescore3", "pyqgis", "xvfb", "xdotool", "vtk", "numpy", "scipy", "pandas", "pillow", "shapely", "r", "rscript", "qcc", "mass", "survival", "libreoffice", "calc", "soffice", "uno", "openpyxl", "python-docx", "docx", "et-xmlfile", "et_xmlfile", "typing-extensions"
+    ],
+    "ale-examinee:exp1201-qgis-v1": [
+      "audacity", "ffmpeg", "ffprobe", "musescore", "musescore3", "pyqgis", "xvfb", "xdotool", "vtk", "numpy", "scipy", "pandas", "pillow", "shapely", "r", "rscript", "qcc", "mass", "survival", "libreoffice", "calc", "soffice", "uno", "openpyxl", "python-docx", "docx", "et-xmlfile", "et_xmlfile", "typing-extensions",
+      "qgis", "qgis_process", "geopandas", "pyogrio", "pyproj", "packaging", "certifi", "xauth"
     ]
   }
 }
