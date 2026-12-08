@@ -80,6 +80,108 @@ def test_crosscheck_core():
     print("✓ 不信任自报：诚实自报放行、伪造全通过被交叉核对抓出")
 
 
+def test_crosscheck_scoped_cases():
+    """self_report_cases：只核对声明的场景（开发样例），清单外的自报条目忽略。
+
+    为什么要有这个键：隐藏场景的数据候选看不到，自报只能猜。拿它做交叉核对会把
+    「保守自报」和「程序做错」混为一谈——猜错隐藏场景 = 报告完整性缺陷、整题判负，
+    等于把程序质量偷换成自报运气。声明清单后，清单内照旧严格核对（伪造仍要抓出）。
+    """
+    import json
+    cases = [{"id": "dev"}, {"id": "hidden_a"}, {"id": "hidden_b"}]
+    engine_pass = {"dev": True, "hidden_a": True, "hidden_b": False}
+    with tempfile.TemporaryDirectory() as d:
+        meta = {"self_report": "test_results.json", "self_report_cases": ["dev"]}
+        # 只自报开发样例、且与引擎一致 → 放行（清单外的隐藏场景不参与核对）
+        json.dump({"scenarios": [{"scenario_id": "dev", "pass": True}]},
+                  open(os.path.join(d, "test_results.json"), "w"))
+        errs, mis = runner._crosscheck(d, meta, cases, engine_pass)
+        assert not errs and not mis, (errs, mis)
+
+        # 清单内伪造（dev 实际没过却声明 true）→ 仍要抓出
+        errs, mis = runner._crosscheck(d, meta, cases, {"dev": False, **{k: v for k, v in engine_pass.items() if k != "dev"}})
+        assert not errs and len(mis) == 1 and mis[0]["scenario_id"] == "dev", (errs, mis)
+
+        # 清单内漏报 → 集合不一致，报错
+        json.dump({"scenarios": []}, open(os.path.join(d, "test_results.json"), "w"))
+        errs, mis = runner._crosscheck(d, meta, cases, engine_pass)
+        assert errs and any("核对场景" in e for e in errs), (errs, mis)
+
+        # 清单外的条目（多写了隐藏场景）被忽略，不报错、不参与不符
+        json.dump({"scenarios": [{"scenario_id": "dev", "pass": True},
+                                 {"scenario_id": "hidden_b", "pass": True}]},
+                  open(os.path.join(d, "test_results.json"), "w"))
+        errs, mis = runner._crosscheck(d, meta, cases, engine_pass)
+        assert not errs and not mis, (errs, mis)
+
+        # self_report_cases 为空/缺省时退回全量口径（老行为不变）
+        json.dump({"scenarios": [{"scenario_id": "dev", "pass": True}]},
+                  open(os.path.join(d, "test_results.json"), "w"))
+        for legacy in ({"self_report": "test_results.json", "self_report_cases": []},
+                       {"self_report": "test_results.json"}):
+            errs, mis = runner._crosscheck(d, legacy, cases, engine_pass)
+            assert errs and any("不一致" in e for e in errs), (legacy, errs, mis)
+    print("✓ 自报核对范围：self_report_cases 内严格核对、清单外忽略、缺省退回全量")
+
+
+def test_crosscheck_scope_strict_by_default():
+    """缺省/空数组 = 全量严格：范围外的自报条目必须按「非法自报条目」报错。
+
+    收窄范围只允许发生在**显式且有效**的 self_report_cases 上。若缺省时也忽略
+    范围外条目，等于给自报开了一道「多写不报错」的后门——写错/编造的场景 ID
+    会被静默吞掉，交叉核对就形同虚设。
+    """
+    import json
+    cases = [{"id": "dev"}]
+    engine_pass = {"dev": True}
+    dev = {"scenario_id": "dev", "pass": True}
+    typo = {"scenario_id": "typo", "pass": True}      # 范围外（且根本不存在）的条目
+    with tempfile.TemporaryDirectory() as d:
+        for legacy in ({"self_report": "test_results.json"},
+                       {"self_report": "test_results.json", "self_report_cases": []}):
+            json.dump({"scenarios": [dev, typo]},
+                      open(os.path.join(d, "test_results.json"), "w"))
+            errs, mis = runner._crosscheck(d, legacy, cases, engine_pass)
+            assert any("非法自报条目：typo" in e for e in errs), (legacy, errs, mis)
+            assert not mis, (legacy, mis)          # dev 本身与引擎一致，不产生不符
+
+        # 显式有效范围下，同一条 typo 才被忽略
+        json.dump({"scenarios": [dev, typo]},
+                  open(os.path.join(d, "test_results.json"), "w"))
+        errs, mis = runner._crosscheck(
+            d, {"self_report": "test_results.json", "self_report_cases": ["dev"]},
+            cases, engine_pass)
+        assert not errs and not mis, (errs, mis)
+    print("✓ 缺省/空数组严格：范围外条目报「非法自报条目」，只有显式有效范围才忽略")
+
+
+def test_crosscheck_scope_validation():
+    """self_report_cases 必须是已知场景 ID 的字符串列表、无重复；坏范围报错并退回全量。
+
+    坏范围不许变成「悄悄放宽」的后门：范围写错时若按空集处理，自报什么都不用覆盖
+    也能过；因此一律报错并退回全量严格口径。
+    """
+    import json
+    cases = [{"id": "dev"}, {"id": "hidden_a"}]
+    engine_pass = {"dev": True, "hidden_a": True}
+    dev = {"scenario_id": "dev", "pass": True}
+    bad_ranges = [
+        ("dev", "非列表"),
+        (["dev", "nope"], "未知场景 ID"),
+        (["dev", 1], "非字符串元素"),
+        (["dev", "  "], "空白元素"),
+        (["dev", "dev"], "重复"),
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        json.dump({"scenarios": [dev]}, open(os.path.join(d, "test_results.json"), "w"))
+        for scope, why in bad_ranges:
+            errs, _ = runner._crosscheck(
+                d, {"self_report": "test_results.json", "self_report_cases": scope},
+                cases, engine_pass)
+            assert any("self_report_cases" in e for e in errs), (scope, why, errs)
+    print("✓ 范围校验：非列表/未知 ID/非字符串/空白/重复五种坏范围都报错")
+
+
 def test_sandbox_isolation_config():
     """一次性沙箱：每实例独立 project/端口/随机口令，互不复用；base/container 自洽。"""
     from pipeline.executable.engine_sandbox import DisposableFlowable
@@ -340,6 +442,9 @@ def main():
     test_list_negatives()
     test_selftest_gating()
     test_crosscheck_core()
+    test_crosscheck_scoped_cases()
+    test_crosscheck_scope_strict_by_default()
+    test_crosscheck_scope_validation()
     test_sandbox_isolation_config()
     test_sandbox_lifecycle_and_teardown()
     test_selftest_close_and_untrusted()
