@@ -14,14 +14,44 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from ...dockercli import docker_bin
 from .base import EngineAdapter, EngineUnavailable, CaseResult, DeployResult
 
 DEFAULT_IMAGE = "python:3.12-slim"
+STARTUP_TIMEOUT = 60
 # 单次调用的默认参数：与扩展前的行为一致（只把会话目录传给交付脚本）
 DEFAULT_INVOCATIONS = [{"name": "main", "args": ["{session}"]}]
+
+
+def run_candidate(cmd, stdout, stderr, timeout, marker):
+    """Start the case timer once Python is running inside the container."""
+    with subprocess.Popen(cmd, stdout=stdout, stderr=stderr) as process:
+        started = time.monotonic()
+        candidate_started = None
+        try:
+            while process.poll() is None:
+                current = time.monotonic()
+                if candidate_started is None:
+                    if marker in os.pread(stderr.fileno(), 16384, 0):
+                        candidate_started = current
+                    elif current - started >= STARTUP_TIMEOUT:
+                        raise EngineUnavailable("Docker 容器启动超时，尚未执行候选程序")
+                elif current - candidate_started >= timeout:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    process.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    continue
+            if candidate_started is None and marker not in os.pread(stderr.fileno(), 16384, 0):
+                error = os.pread(stderr.fileno(), 2000, 0).decode(errors="replace")
+                raise EngineUnavailable("Docker 未进入候选执行： " + error[:500])
+            return process.returncode
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def _artifact_escape_err(arts):
