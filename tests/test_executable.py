@@ -142,7 +142,7 @@ def test_crosscheck_scope_strict_by_default():
             json.dump({"scenarios": [dev, typo]},
                       open(os.path.join(d, "test_results.json"), "w"))
             errs, mis = runner._crosscheck(d, legacy, cases, engine_pass)
-            assert any("非法自报条目：typo" in e for e in errs), (legacy, errs, mis)
+            assert errs == ["非法自报条目：typo", "自报场景集合与 cases 不一致"], (legacy, errs)
             assert not mis, (legacy, mis)          # dev 本身与引擎一致，不产生不符
 
         # 显式有效范围下，同一条 typo 才被忽略

@@ -207,20 +207,16 @@ def _crosscheck(output_dir, task_meta, cases, engine_pass):
             continue
         if sid in claimed:
             errors.append("自报场景重复：" + sid)
-        if sid not in expected_ids:
-            # 只有显式给了有效范围才忽略范围外条目；全量口径下多写＝非法条目
-            if scoped:
-                continue
-            errors.append("非法自报条目：%s" % sid)
+        if scoped and sid not in expected_ids:
             continue
-        if not isinstance(p, bool):
+        if sid not in expected_ids or not isinstance(p, bool):
             errors.append("非法自报条目：%s" % sid)
-            continue
         claimed[sid] = p
     if set(claimed) != expected_ids:
         errors.append("自报场景集合与%s不一致" % ("核对场景" if scoped else " cases "))
-    for sid in expected_ids:
-        eng = engine_pass.get(sid)
+    for sid, eng in engine_pass.items():
+        if scoped and sid not in expected_ids:
+            continue
         if claimed.get(sid) != eng:
             mismatches.append({"scenario_id": sid, "claimed": claimed.get(sid), "engine": eng})
     return errors, mismatches
