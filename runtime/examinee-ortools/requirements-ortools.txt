@@ -1,0 +1,4 @@
+# Additional distributions on the registered science image.
+ortools==9.15.6755
+protobuf==6.33.5
+immutabledict==4.3.1

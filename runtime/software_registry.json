@@ -25,6 +25,9 @@
     "maven": "同 java"
   },
   "images": {
+    "ale-examinee:py3.12-or-draft-v1": "runtime/examinee-ortools/Dockerfile（基于已登记科学镜像，固定 OR-Tools CP-SAT 及附加依赖）",
+    "ale-examinee:py3.12-sci-v2-x2-draft": "runtime/examinee-x2-draft/Dockerfile（历史考生镜像；锁定 Python 依赖，含 OpenDSS）",
+    "ale-examinee:py3.12-sci-v4-x2-candidate": "runtime/examinee-x2-draft/Dockerfile（X2 历史考生镜像；版本对照见同目录 README.md）",
     "ale-examinee:py3.12-sci-v1": "runtime/examinee/Dockerfile",
     "ale-examinee:cellprofiler-4.2.8": "外部专家 CellProfiler 题（构建定义在 ~/expert-1028/env-cellprofiler，未入库）",
     "ale-examinee:ltspice-26": "外部专家 LTspice 题（构建定义在 ~/expert-1028/env-ltspice，未入库）",
@@ -47,6 +50,9 @@
     "ale-examinee:exp1201-qgis-v1": "runtime/examinee-qgis/Dockerfile（真实 QGIS 桌面/PyQGIS/qgis_process 3.40.6、GeoPandas 1.1.1/pyogrio 0.13.0；已验 linux/arm64，持久 GeoPackage/project 保存与正常 Save/退出0；版本/SHA/镜像ID见 runtime/examinee-qgis/verified-images.json）"
   },
   "imageSoftware": {
+    "ale-examinee:py3.12-or-draft-v1": ["ortools"],
+    "ale-examinee:py3.12-sci-v2-x2-draft": ["opendssdirect.py", "dss-python"],
+    "ale-examinee:py3.12-sci-v4-x2-candidate": ["opendssdirect.py", "dss-python"],
     "ale-examinee:cellprofiler-4.2.8": [
       "cellprofiler"
     ],
