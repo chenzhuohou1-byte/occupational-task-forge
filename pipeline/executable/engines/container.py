@@ -14,14 +14,45 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from ...dockercli import docker_bin
 from .base import EngineAdapter, EngineUnavailable, CaseResult, DeployResult
 
 DEFAULT_IMAGE = "python:3.12-slim"
+STARTUP_TIMEOUT = 60
 # 单次调用的默认参数：与扩展前的行为一致（只把会话目录传给交付脚本）
 DEFAULT_INVOCATIONS = [{"name": "main", "args": ["{session}"]}]
+
+
+def run_candidate(cmd, stdout, stderr, timeout, marker):
+    """Wait for the startup marker, then give the candidate its own deadline."""
+    with subprocess.Popen(cmd, stdout=stdout, stderr=stderr) as process:
+        startup_deadline = time.monotonic() + STARTUP_TIMEOUT
+        try:
+            while True:
+                returncode = process.poll()
+                if marker in os.pread(stderr.fileno(), 16384, 0):
+                    break
+                if returncode is not None:
+                    error = os.pread(stderr.fileno(), 2000, 0).decode(errors="replace")
+                    raise EngineUnavailable("Docker 未进入候选执行： " + error[:500])
+                remaining = startup_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EngineUnavailable("Docker 容器启动超时，尚未执行候选程序")
+                time.sleep(min(0.01, remaining))
+
+            if returncode is not None:
+                return returncode
+            candidate_deadline = time.monotonic() + timeout
+            returncode = process.wait(timeout=max(0, candidate_deadline - time.monotonic()))
+            if time.monotonic() >= candidate_deadline:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return returncode
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def _artifact_escape_err(arts):
