@@ -22,6 +22,48 @@ ALE_RUNS = os.path.join(os.path.dirname(ROOT), "ale-runs")
 
 
 # ---------------- A. 离线纯逻辑 ----------------
+def test_run_candidate_deadlines():
+    """Preserve output and distinguish startup faults from candidate timeouts."""
+    import subprocess
+    from unittest.mock import MagicMock, patch
+
+    from pipeline.executable.engines import container
+
+    marker = b"candidate-started\n"
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        cmd = [sys.executable, "-c", "import os; os.write(2, %r); os.write(1, b'\\x00ok')" % marker]
+        assert container.run_candidate(cmd, stdout, stderr, 5, marker) == 0
+        stdout.seek(0)
+        assert stdout.read() == b"\x00ok"
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        cmd = [sys.executable, "-c", "raise SystemExit('startup failed')"]
+        try:
+            container.run_candidate(cmd, stdout, stderr, 5, marker)
+        except container.EngineUnavailable as exc:
+            assert "startup failed" in str(exc), exc
+        else:
+            raise AssertionError("a process that exits before the marker must be a startup fault")
+
+    # A wait may return success after the deadline if the parent was descheduled.
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.poll.side_effect = [None, 0]
+    process.wait.return_value = 0
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        stderr.write(marker)
+        stderr.flush()
+        with patch.object(container.subprocess, "Popen", return_value=process), \
+             patch.object(container.time, "monotonic", side_effect=[0.0, 1.0, 1.0, 2.01]):
+            try:
+                container.run_candidate(["candidate"], stdout, stderr, 1, marker)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                raise AssertionError("a candidate observed exiting after the deadline must time out")
+    process.wait.assert_called_once_with(timeout=1.0)
+    print("✓ 容器候选执行保留原始输出，区分启动失败与候选超时")
+
+
 def test_is_executable():
     exec_task = Task("t", "/tmp/x", {"evaluation": {"type": "executable_artifact"}})
     num_task = Task("t", "/tmp/x", {"evaluation": {"type": "numeric_tabular"}})
@@ -336,6 +378,7 @@ def main():
     test_fault_and_empty_cases()
     test_scorer_imports_pipeline_without_pythonpath()
     test_docker_bin_fallback()
+    test_run_candidate_deadlines()
     test_is_executable()
     test_list_negatives()
     test_selftest_gating()

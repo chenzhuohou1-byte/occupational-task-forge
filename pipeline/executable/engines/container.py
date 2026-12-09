@@ -27,28 +27,29 @@ DEFAULT_INVOCATIONS = [{"name": "main", "args": ["{session}"]}]
 
 
 def run_candidate(cmd, stdout, stderr, timeout, marker):
-    """Start the case timer once Python is running inside the container."""
+    """Wait for the startup marker, then give the candidate its own deadline."""
     with subprocess.Popen(cmd, stdout=stdout, stderr=stderr) as process:
-        started = time.monotonic()
-        candidate_started = None
+        startup_deadline = time.monotonic() + STARTUP_TIMEOUT
         try:
-            while process.poll() is None:
-                current = time.monotonic()
-                if candidate_started is None:
-                    if marker in os.pread(stderr.fileno(), 16384, 0):
-                        candidate_started = current
-                    elif current - started >= STARTUP_TIMEOUT:
-                        raise EngineUnavailable("Docker 容器启动超时，尚未执行候选程序")
-                elif current - candidate_started >= timeout:
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                try:
-                    process.wait(timeout=0.1)
-                except subprocess.TimeoutExpired:
-                    continue
-            if candidate_started is None and marker not in os.pread(stderr.fileno(), 16384, 0):
-                error = os.pread(stderr.fileno(), 2000, 0).decode(errors="replace")
-                raise EngineUnavailable("Docker 未进入候选执行： " + error[:500])
-            return process.returncode
+            while True:
+                returncode = process.poll()
+                if marker in os.pread(stderr.fileno(), 16384, 0):
+                    break
+                if returncode is not None:
+                    error = os.pread(stderr.fileno(), 2000, 0).decode(errors="replace")
+                    raise EngineUnavailable("Docker 未进入候选执行： " + error[:500])
+                remaining = startup_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EngineUnavailable("Docker 容器启动超时，尚未执行候选程序")
+                time.sleep(min(0.01, remaining))
+
+            if returncode is not None:
+                return returncode
+            candidate_deadline = time.monotonic() + timeout
+            returncode = process.wait(timeout=max(0, candidate_deadline - time.monotonic()))
+            if time.monotonic() >= candidate_deadline:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return returncode
         finally:
             if process.poll() is None:
                 process.kill()
