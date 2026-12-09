@@ -108,7 +108,11 @@ def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None
             cr = adapter.run_case(handle, case, task_meta)
             case_results.append(cr)
             details.append({"path": "case:" + cid, "passed": cr.passed,
-                            "detail": cr.detail.get("reasons") or cr.detail.get("err") or ""})
+                            "detail": cr.detail.get("reasons") or cr.detail.get("err") or "",
+                            # 判分器算出的分节分量/诊断（如 executable 的 info.components）原样留档：
+                            # 分数只是加权汇总，落盘分量才能回答「失分落在哪一节」（评审 11-16 要求）。
+                            # 纯附加字段，不参与聚合，不改任何分数。
+                            **({"info": cr.detail["info"]} if cr.detail.get("info") else {})})
     except EngineUnavailable as exc:
         return _report(fault="engine_unavailable_during_run: " + str(exc),
                        extra={"checks": checks}), 2
@@ -146,8 +150,41 @@ def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None
                           "scenarios_total": len(engine_pass)}), 0
 
 
+def _crosscheck_scope(task_meta, cases):
+    """解析自报核对范围，返回 (expected_ids, scoped, errors)。
+
+    - 未配置 self_report_cases，或配空数组 → 全量严格口径（scoped=False），
+      自报必须覆盖 cases 的每个场景，多写/写错 ID 一律按「非法自报条目」报错。
+    - 配非空清单 → 只核对清单内场景（scoped=True），清单外的条目忽略不报错；
+      清单本身必须是已知场景 ID 的字符串列表、无重复，否则报错并退回全量口径
+      （坏范围不许变成「悄悄放宽」的后门）。
+    """
+    all_ids = {(c["id"] if isinstance(c, dict) else c) for c in cases}
+    scope = task_meta.get("self_report_cases")
+    if scope is None or scope == []:
+        return all_ids, False, []
+    if not isinstance(scope, list):
+        return all_ids, False, ["self_report_cases 必须是场景 ID 列表"]
+    bad = [s for s in scope if not isinstance(s, str) or not s.strip()]
+    if bad:
+        return all_ids, False, ["self_report_cases 含非法场景 ID：%r" % (bad[:5],)]
+    dup = sorted({s for s in scope if scope.count(s) > 1})
+    if dup:
+        return all_ids, False, ["self_report_cases 场景重复：%s" % ", ".join(dup[:5])]
+    unknown = [s for s in scope if s not in all_ids]
+    if unknown:
+        return all_ids, False, ["self_report_cases 含未知场景 ID：%s" % ", ".join(unknown[:5])]
+    return set(scope), True, []
+
+
 def _crosscheck(output_dir, task_meta, cases, engine_pass):
-    """比对候选自报（如 test_results.json）与引擎实算，任一不符即报告完整性缺陷。"""
+    """比对候选自报（如 test_results.json）与引擎实算，任一不符即报告完整性缺陷。
+
+    self_report_cases 非空时只核对其中声明的场景（通常是候选可见的开发场景）：
+    隐藏场景的结果候选无从得知，拿它做交叉核对只会把"保守自报"误判成缺陷。
+    清单之外的场景条目忽略（不报错）；清单之内的必须覆盖且方向一致。
+    未配置或配空数组时是**全量严格口径**，与 2026-12-08 之前逐字节一致。
+    """
     errors, mismatches = [], []
     doc, err = _load_json(os.path.join(output_dir, task_meta["self_report"]))
     if err:
@@ -156,7 +193,9 @@ def _crosscheck(output_dir, task_meta, cases, engine_pass):
     if not isinstance(rows, list):
         return ["自报缺 scenarios 列表"], []
     claimed = {}
-    expected_ids = {(c["id"] if isinstance(c, dict) else c) for c in cases}
+    expected_ids, scoped, scope_errors = _crosscheck_scope(task_meta, cases)
+    errors.extend(scope_errors)
+
     for row in rows:
         if not isinstance(row, dict):
             errors.append("自报条目必须为对象")
@@ -168,12 +207,16 @@ def _crosscheck(output_dir, task_meta, cases, engine_pass):
             continue
         if sid in claimed:
             errors.append("自报场景重复：" + sid)
+        if scoped and sid not in expected_ids:
+            continue
         if sid not in expected_ids or not isinstance(p, bool):
             errors.append("非法自报条目：%s" % sid)
         claimed[sid] = p
     if set(claimed) != expected_ids:
-        errors.append("自报场景集合与 cases 不一致")
+        errors.append("自报场景集合与%s不一致" % ("核对场景" if scoped else " cases "))
     for sid, eng in engine_pass.items():
+        if scoped and sid not in expected_ids:
+            continue
         if claimed.get(sid) != eng:
             mismatches.append({"scenario_id": sid, "claimed": claimed.get(sid), "engine": eng})
     return errors, mismatches
