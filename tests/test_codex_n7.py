@@ -81,9 +81,22 @@ class CodexN7(unittest.TestCase):
         subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(key)], check=True)
         sig = subprocess.check_output(["ssh-keygen","-Y","sign","-f",str(key),"-n","ale-n7"],
                                       input=profile.signable(trial)).decode()
-        reg = {profile.PROFILE: {"ruler":"frontier-test", "publicKey":key.with_suffix(".pub").read_text().strip()}}
+        author = self.root / "author"
+        subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(author)], check=True)
+        author_sig = subprocess.check_output(["ssh-keygen","-Y","sign","-f",str(author),"-n","ale-n7"],
+                                             input=profile.signable(trial)).decode()
+        author_entry = {**trial, "signature":author_sig}
+        reg = {profile.PROFILE: {"ruler":"frontier-test", "publicKeys":{
+            "first":key.with_suffix(".pub").read_text().strip(),
+            "author":author.with_suffix(".pub").read_text().strip(),
+        }}}
         with patch.dict(profile.QUALIFIED, reg):
             signed = {**trial,"signature":sig}
+            self.assertEqual(self.detail(author_entry,old)["前沿档"]["前沿档版本"], "frontier-test")
+            del reg[profile.PROFILE]["publicKeys"]["author"]
+            self.assertEqual(self.detail(author_entry,old)["前沿档"]["前沿档版本"], "frontier-v2")
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                runner.check_setup(author.with_suffix(".pub"))
             d = self.detail(signed,old)
             self.assertEqual((d["tier"],d["级别来源"],d["前沿档"]["前沿档版本"]), ("L4","实测","frontier-test"))
             self.assertEqual(self.detail(signed,vision=True)["级别来源"], "推定")

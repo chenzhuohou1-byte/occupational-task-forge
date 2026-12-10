@@ -40,12 +40,23 @@ python -m pipeline.cli qc --all                 # 要 进库=True（六条件：
 
 ## 7. 难度体检（契约 §6.3，决定算不算有效数据）
 
-新题的前沿档可交给维护方集中测量。提交数据 PR 后，按 [Codex 前沿跑分交接说明](Codex前沿跑分交接.md) 发送任务 ID 和提交 SHA。以下是自行测便宜档的网关命令。
+出题人自行完成便宜档和所需的前沿档测量。Codex 前沿档的本机配置、签名回填和提交步骤见 [协作者独立跑分指南](Codex前沿跑分交接.md)。使用 iDev 时先按仓库的 `.env.example` 配置自己的网关地址、凭据、私有任务目录和跑分目录。在框架仓根目录设置本题路径，结果写到任务目录以外。下面是文本 / Python 题的用法，视觉题按任务要求使用视觉工具集。
 
-```
-source ~/ale-runtime/env.sh   # 考生解释器与软件（ALE_RUN_PYTHON/ALE_RUN_PATH/ALE_RUN_RUNTIME）；走 docker 的题改设 ALE_RUN_SANDBOX=docker
+```sh
+TASK_DIR="/绝对路径/私有数据仓/领域/任务目录"
+RUN_DIR="/绝对路径/私有跑分目录/任务ID-批次"
+mkdir -p "$RUN_DIR"
+source ~/ale-runtime/env.sh   # Docker 考场改为按任务配置 ALE_RUN_SANDBOX=docker 和考生镜像
 export ALE_LLM_MAX_TOKENS=32000 ALE_RUN_PYTHON_TIMEOUT=600
-ALE_LLM_MODEL=glm-5.3-flash   ALE_LLM_REASONING_EFFORT=low N7_MODE=agent N7_TOOLS=python N7_RUNS=3  N7_TIER=便宜档 N7_TASK=<id> N7_OUT=runs/n7/<id>-glm.json python3 n7_run.py
+export N7_MODE=agent N7_TOOLS=python N7_TASK="$TASK_DIR"
+
+# 便宜档
+ALE_LLM_MODEL=glm-5.3-flash ALE_LLM_REASONING_EFFORT=low N7_RUNS=3 N7_TIER=便宜档 \
+  N7_OUT="$RUN_DIR/cheap.json" python3 n7_run.py --write-card
+
+# 需要测前沿档且选择 iDev 时使用。已用 Codex 完成本档可跳过。
+ALE_LLM_MODEL=gpt-6.1-sol ALE_LLM_REASONING_EFFORT=low ALE_LLM_TEMPERATURE=1 N7_RUNS=10 N7_TIER=前沿档 \
+  N7_OUT="$RUN_DIR/frontier.json" python3 n7_run.py --write-card
 ```
 - **开跑前检查**：真实测量缺上面前两行的任一设置，n7_run 直接拒跑并列出缺什么（11-16 一批 4 组测量因漏设作废）。只为复现旧口径时加 `N7_ALLOW_DEFAULTS=1`。
 - **便宜档模型**：glm-5.3-flash 在大题上常把推理写满 32000 token、回答为空（测量故障），凑不满有效跑时换 `qc.CHEAP_MODELS` 里的 DeepSeek-V4.1-Flash，跑数可合并（契约 §6.3.1）。
