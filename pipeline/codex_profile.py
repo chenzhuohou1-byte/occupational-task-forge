@@ -12,10 +12,12 @@ TOOLSET = "external:codex-cli"
 PROFILE = "codex-macos-sci-v1"
 CLI_VERSION = "codex-cli 0.174.0-alpha.17"
 BUDGET = {"reasoningEffort": "high", "wallSeconds": 1500, "runtime": "macos-arm64-py3.12-sci-v3"}
-# Register PROFILE -> {ruler, publicKey} with the reviewed anchor results.
+# Each approved operator supplies a public key. The private key stays on their machine.
 QUALIFIED = {
     PROFILE: {"ruler": "frontier-v3",
-              "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBdupFxTKgtZCiYvxbum1rvYh6GQHIIC/VH2BxbBRR+j ale-n7-codex-macos-sci-v1"},
+              "publicKeys": {
+                  "original-runner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBdupFxTKgtZCiYvxbum1rvYh6GQHIIC/VH2BxbBRR+j ale-n7-codex-macos-sci-v1",
+              }},
 }
 
 
@@ -64,7 +66,8 @@ def verified_ruler(entry):
         return None
     with tempfile.TemporaryDirectory(prefix="n7_verify_") as tmp:
         allowed, signature = Path(tmp) / "allowed", Path(tmp) / "signature"
-        allowed.write_text("n7-codex " + registration["publicKey"] + "\n")
+        allowed.write_text("".join("n7-codex " + key + "\n"
+                                   for key in registration["publicKeys"].values()))
         signature.write_text(entry["signature"])
         try:
             result = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed),

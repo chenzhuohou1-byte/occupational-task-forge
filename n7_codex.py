@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import shlex
@@ -208,16 +209,47 @@ def replay(task, folder):
             "_faults": faults, "entry": entry}
 
 
+def check_host():
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        raise ValueError("this profile requires an Apple Silicon macOS host")
+    if subprocess.check_output(["codex", "--version"], text=True).strip() != profile.CLI_VERSION:
+        raise ValueError("requires " + profile.CLI_VERSION)
+
+
+def check_setup(public_key):
+    keys = profile.QUALIFIED[profile.PROFILE]["publicKeys"]
+    supplied = public_key.read_text().split()
+    if len(supplied) < 2 or not any(supplied[:2] == key.split()[:2] for key in keys.values()):
+        raise ValueError("public key is not registered for " + profile.PROFILE)
+    check_host()
+    with tempfile.TemporaryDirectory(prefix="ale_codex_setup_") as tmp:
+        work = Path(tmp)
+        (work / "software").mkdir()
+        (work / "_scratch").mkdir()
+        runtime(work)
+        subprocess.run(["software/check-runtime"], cwd=work, check=True)
+    print("Registered key, CLI and local science runtime verified.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("task", type=Path)
-    p.add_argument("campaign", type=Path)
+    p.add_argument("task", type=Path, nargs="?")
+    p.add_argument("campaign", type=Path, nargs="?")
     p.add_argument("--runs", type=int, default=10)
     action = p.add_mutually_exclusive_group()
+    action.add_argument("--check-setup", type=Path, metavar="PUBLIC_KEY",
+                        help="check registered public key and local runtime without a model call")
     action.add_argument("--replay", action="store_true")
     action.add_argument("--resume", action="store_true")
-    p.add_argument("--sign-key", type=Path, help="sign the offline-replayed report using a maintainer SSH key")
+    p.add_argument("--sign-key", type=Path, help="sign the offline-replayed report using a registered operator SSH key")
     args = p.parse_args()
+    if args.check_setup:
+        if args.task or args.campaign or args.sign_key:
+            p.error("--check-setup takes only a public key")
+        check_setup(args.check_setup)
+        return 0
+    if not args.task or not args.campaign:
+        p.error("task and campaign are required")
     if args.sign_key and not args.replay:
         p.error("--sign-key requires --replay")
     task, folder = load_task(args.task), args.campaign.resolve()
@@ -232,10 +264,9 @@ def main():
 
 def campaign(task, folder, args):
     if not args.replay:
-        if args.runs < 1 or sys.platform != "darwin" or task.card["evaluation"].get("visionRequired"):
+        if args.runs < 1 or task.card["evaluation"].get("visionRequired"):
             raise ValueError("requires macOS, a text task, and a positive number of trials")
-        if subprocess.check_output(["codex", "--version"], text=True).strip() != profile.CLI_VERSION:
-            raise ValueError("CLI version differs from the candidate profile")
+        check_host()
     if not (args.replay or args.resume):
         header = dict(model=profile.MODEL, toolset=profile.TOOLSET, profile=profile.PROFILE,
                       budget=profile.BUDGET, cliVersion=profile.CLI_VERSION, taskId=task.task_id,
@@ -263,6 +294,8 @@ def campaign(task, folder, args):
         result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(args.sign_key), "-n", "ale-n7"],
                                 input=profile.signable(report["entry"]), capture_output=True, check=True)
         report["entry"]["signature"] = result.stdout.decode()
+        if not profile.verified_ruler(report["entry"]):
+            raise ValueError("signing key is not registered for " + profile.PROFILE)
         save(folder / "signature.json", report["entry"]["signature"])
     elif (folder / "signature.json").is_file():
         report["entry"]["signature"] = json.loads((folder / "signature.json").read_text())
