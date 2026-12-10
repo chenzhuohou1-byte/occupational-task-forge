@@ -32,7 +32,7 @@ import os
 import sys
 import time
 
-from pipeline import agentsolve, qc, tasks, llm, vision
+from pipeline import agentsolve, codex_profile, qc, tasks, llm, vision
 from pipeline.config import PipelineConfig
 from pipeline.cost import CostTracker
 
@@ -74,6 +74,8 @@ def frontier_model_notice(model):
     def _hit(r):
         return name == r["model"] or name in {str(a).lower() for a in r.get("aliases") or ()}
 
+    if name == codex_profile.MODEL:
+        return "ℹ️  Codex 前沿跑分使用 n7_codex.py，由独立考场原卷重判、维护方签名后回填"
     current = qc.FRONTIER_RULERS[-1]
     if _hit(current):
         return ""
@@ -620,6 +622,16 @@ def main():
         # N7_SCORER_VERSION 显式重盖一次——必须人为确认"判分器真没改过"才该这么做，
         # 所以只认显式环境变量，绝不自动按卡上值悄悄改写别人的测量数字。
         forced = os.environ.get("N7_SCORER_VERSION")
+        if entry.get("toolset") == codex_profile.TOOLSET or entry.get("model") == codex_profile.MODEL:
+            from pathlib import Path
+            from n7_codex import replay
+            task = resolve_task(cfg, rep["task_id"])
+            verified = replay(task, Path(sys.argv[i + 1]).resolve().parent)
+            if "signature" in entry:
+                signature_file = Path(sys.argv[i + 1]).resolve().parent / "signature.json"
+                verified["entry"]["signature"] = json.loads(signature_file.read_text())
+            if rep != verified or forced or not complete_report(verified):
+                sys.exit("Codex 回填要求完整、可离线重判的同版本原始轮次")
         if forced and str(entry.get("scorerVersion") or "") != forced:
             print("· 按 N7_SCORER_VERSION 把本条 scorerVersion 由 %r 重盖为 %r"
                   % (entry.get("scorerVersion"), forced), file=sys.stderr)

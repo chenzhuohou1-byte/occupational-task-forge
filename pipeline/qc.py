@@ -9,13 +9,13 @@ import re
 import shutil
 import tempfile
 
-from . import harness
+from . import codex_profile, harness
 
 # ---- §6.3 难度分级 / §7 用途 的两组常量（2026-10-14 口径变更） ----
 # §6.3.1 考生模型（2026-11-16）。两档管法不同：
 #   便宜档只切 L1 一刀，名单里的模型任选（值是准入日期，准入前要过锚点对齐）；一道题有几个
 #   便宜模型的测量就**合并跑数**算满分率，不挑最好看的那条 —— 防挑模型，也顺带压 3 跑噪声。
-#   前沿档切 L2/L3/L4 三级，同一时刻只认一个：换模型＝在 FRONTIER_RULERS 末尾追加，旧行不改不删，
+#   网关前沿标尺按版本追加。独立 Codex 考场按签名及校准版本单独登记，见 codex_profile。
 #   老题上旧前沿档的测量照认、明细记用的哪一版，不全量重测。
 CHEAP_MODELS = {                        # measuredDifficulty.model 的小写形式 → 准入日期
     "glm-5.3-flash": "2026-10-16",
@@ -32,7 +32,7 @@ FRONTIER_RULERS = (
     {"id": "frontier-v2", "since": "2026-12-02", "model": "gpt-6.1-sol",
      "aliases": ("gpt-6.1-sol-满血版",)},
 )
-FRONTIER_MODEL = FRONTIER_RULERS[-1]["model"]   # 现行前沿档（网关实收名），新测量一律用它
+FRONTIER_MODEL = FRONTIER_RULERS[-1]["model"]   # 网关考法的默认模型；独立 Codex 考场另行选取。
 L1_FLOOR = 2.0 / 3 - 1e-9               # 便宜档满分率 ≥ 2/3 → L1（便宜档只用来切这一刀）
 # 前沿档两刀按 ALE 论文的严格通过率刻度（§6.3）：最难层 Last-Exam 0–9%、全谱层 Full-Spectrum 13–20%
 L4_CEIL = 0.10 + 1e-9                   # 前沿档满分率 ≤ 10% → L4（≈ ALE Last-Exam）
@@ -675,10 +675,22 @@ def _first_specific(whys):
     return next((w for w in whys if not w.startswith("未测")), whys[0])
 
 
-def _frontier_run(md, cur_ver, prefer=None):
+def _frontier_run(md, cur_ver, prefer=None, task=None):
     """按现行前沿档 → 旧前沿档的顺序找测量，返回 (条目, 缺的原因, 版本 id)。
     现行前沿档有测量就用它；没有才退到旧的（老题保留旧前沿档的级别，§6.3.1）。
     同一档下先认登记名、再认显式登记的网关别名——两条路由实测是同一个后端模型。"""
+    trials = [e for e in md if task and codex_profile.valid_entry(e, task.task_id, cur_ver)]
+    best = max(trials, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
+    declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
+    compatible = declared is None or declared == codex_profile.PROFILE
+    if compatible and prefer != VISION_TOOLSET and codex_profile.QUALIFIED and trials:
+        from n7_codex import tree_hash
+        from pathlib import Path
+        for entry in sorted(trials, key=lambda e: e["measuredAt"], reverse=True):
+            if entry["nRuns"] >= FRONT_MIN_RUNS:
+                ruler = codex_profile.verified_ruler(entry)
+                if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
+                    return entry, "", ruler
     whys = []
     for r in reversed(FRONTIER_RULERS):
         for name in (r["model"],) + tuple(r.get("aliases") or ()):
@@ -686,6 +698,8 @@ def _frontier_run(md, cur_ver, prefer=None):
             if e:
                 return e, "", r["id"]
             whys.append(why)
+    if best:
+        return best, "", "codex-pilot"
     return None, _first_specific(whys), None
 
 
@@ -721,14 +735,18 @@ def _vision_hedge(need_vision, entries):
     if not need_vision:
         return []
     # 外部 agent 自带看图能力（zulu 读图片返回像素），且已由 _external_hedge 降推定，不再重复提示
-    bad = [n for n, e in entries if e and str(e.get("toolset")) != VISION_TOOLSET and not _is_external(e)]
+    bad = [n for n, e in entries if e and str(e.get("toolset")) != VISION_TOOLSET and (not _is_external(e) or e.get("toolset") == codex_profile.TOOLSET)]
     return (["%s 不是看图考法（任务卡 visionRequired=true），失分可能来自看不见图，需按 %s 重测"
              % ("/".join(bad), VISION_TOOLSET)] if bad else [])
 
 
-def _external_hedge(entries):
+def _external_hedge(entries, front_ver=None):
     """外部 agent 的测量（§6.3 校准附注 6）：资格校准前只给推定级。"""
-    ext = [(n, e) for n, e in entries if e and _is_external(e)]
+    ext = [(n, e) for n, e in entries if e and _is_external(e)
+           and not (n == "前沿档" and e.get("toolset") == codex_profile.TOOLSET
+                    and any(front_ver == reg["ruler"] for reg in codex_profile.QUALIFIED.values()))]
+    if any(e.get("toolset") == codex_profile.TOOLSET for _, e in ext):
+        return ["Codex 试测：核对标尺锚点准入、任务运行环境声明、有效轮数及维护方签名"]
     return (["%s 是外部 agent 测量（%s），该 agent 在锚点题上做资格校准之前只给推定级"
              % ("/".join(n for n, _ in ext), "/".join(sorted({str(e.get("toolset")) for _, e in ext})))]
             if ext else [])
@@ -769,7 +787,7 @@ def difficulty_tier(task):
     need_vision = bool((task.card.get("evaluation") or {}).get("visionRequired"))
     prefer = VISION_TOOLSET if need_vision else None
     cheap, cheap_why = _cheap_pool(md, cur_ver, prefer)
-    front, front_why, front_ver = _frontier_run(md, cur_ver, prefer)
+    front, front_why, front_ver = _frontier_run(md, cur_ver, prefer, task)
     base = {**base, "判分器版本": cur_ver,
             "便宜档": _md_row(cheap) if cheap else {"缺": cheap_why},
             "前沿档": {**_md_row(front), "前沿档版本": front_ver} if front else {"缺": front_why}}
@@ -797,7 +815,10 @@ def difficulty_tier(task):
         if str(front.get("toolset")) == LEGACY_AGENT_TOOLSET:
             hedge.append("前沿档是旧考法 agent-file-tools（不能跑代码，偏硬），需按 %s 重测" % AGENT_TOOLSET)
         hedge += _vision_hedge(need_vision, [("前沿档", front)])
-        hedge += _external_hedge([("前沿档", front)])
+        hedge += _external_hedge([("前沿档", front)], front_ver)
+        if ffpr > L3_CEIL and len(hedge) == 1:
+            base["已测区间"] = ["L1", "L2"]
+            base["补测计划"] = {"档位": "便宜档", "有效轮数": 3, "若通过两轮": "同口径补到 6 轮"}
         src = "推定" if hedge else "实测"
         return True, {**base, "tier": tier, "级别来源": src, "可判定": True,
                       "说明": note, **({"待补": hedge} if hedge else {})}
@@ -820,16 +841,16 @@ def difficulty_tier(task):
 
     # 擦线补跑：便宜档 3 跑只能落在 0/⅓/⅔/1，L1|L2 边界恰在 ⅔ 上，擦线的题靠运气落级
     cn = cheap.get("nRuns") or 0
-    if abs(cfpr - 2.0 / 3) < 1e-9 and cn < 6:
+    if cn < 6 and abs(cfpr - 2.0 / 3) <= 0.00005:
         hedge.append("便宜档 fpr 正落在 L1|L2 边界 2/3 上而 nRuns=%d < 6，需补跑" % cn)
     legacy = [n for n, e in (("便宜档", cheap), ("前沿档", front))
-              if e and str(e.get("toolset")) == LEGACY_AGENT_TOOLSET]
+              if e and (n == "便宜档" or tier != "L1") and str(e.get("toolset")) == LEGACY_AGENT_TOOLSET]
     if legacy:
         hedge.append("%s 是旧考法 agent-file-tools（不能跑代码，偏硬），需按 %s 重测"
                      % ("/".join(legacy), AGENT_TOOLSET))
     # L1 只看便宜档：便宜档不看图都满分了，看图只会更容易，结论站得住，不提示
     hedge += _vision_hedge(need_vision, [("前沿档", front)] if tier != "L1" else [])
-    hedge += _external_hedge([("便宜档", cheap)] + ([("前沿档", front)] if tier != "L1" else []))
+    hedge += _external_hedge([("便宜档", cheap)] + ([("前沿档", front)] if tier != "L1" else []), front_ver)
     src = "推定" if hedge else "实测"
     return True, {**base, "tier": tier, "级别来源": src, "可判定": True,
                   "说明": note, **({"待补": hedge} if hedge else {})}

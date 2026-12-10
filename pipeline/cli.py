@@ -35,6 +35,9 @@ def main(argv=None):
 
     sub.add_parser("list")
 
+    pp = sub.add_parser("tier-backlog", help="离线列出推定与未测任务、已有证据和待补项")
+    pp.add_argument("task", nargs="?")
+
     pr = sub.add_parser("run")
     pr.add_argument("task")
     pr.add_argument("--solver", choices=["golden", "empty", "neg"], default="golden")
@@ -95,6 +98,11 @@ def main(argv=None):
     if args.cmd == "list":
         for t in discover_tasks(cfg.tasks_dir):
             print("%s\t%s" % (t.task_id, t.dir))
+        return 0
+
+    if args.cmd == "tier-backlog":
+        rows = [qc.difficulty_tier(t)[1] for t in _tasks(args, cfg)]
+        _pp([r for r in rows if r["级别来源"] != "实测"])
         return 0
 
     if args.cmd == "run":
