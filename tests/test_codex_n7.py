@@ -25,8 +25,6 @@ class CodexN7(unittest.TestCase):
         self.task = load_task(shutil.copytree(next((ROOT / "tasks/_demo").iterdir()), self.root / "task"))
         self.folder = self.root / "campaign"
         self.folder.mkdir()
-        self.task.card["evaluation"]["codexProfile"] = profile.PROFILE
-        runner.save(Path(self.task.dir) / "task_card.json", self.task.card)
         self.header = dict(model=profile.MODEL, toolset=profile.TOOLSET, profile=profile.PROFILE,
                            budget=profile.BUDGET, cliVersion=profile.CLI_VERSION, taskId=self.task.task_id,
                            measuredAt="2026-12-10", requested=1, scorerVersion="1.0",
@@ -89,6 +87,9 @@ class CodexN7(unittest.TestCase):
             d = self.detail(signed,old)
             self.assertEqual((d["tier"],d["级别来源"],d["前沿档"]["前沿档版本"]), ("L4","实测","frontier-test"))
             self.assertEqual(self.detail(signed,vision=True)["级别来源"], "推定")
+            self.task.card["evaluation"]["codexProfile"] = "other-runtime"
+            self.assertEqual(self.detail(signed,old)["tier"], "L3")
+            del self.task.card["evaluation"]["codexProfile"]
             self.assertEqual(self.detail(trial,old)["tier"], "L3")
             self.assertEqual(self.detail({**signed,"measuredAt":"changed"},old)["tier"], "L3")
             (Path(self.task.dir)/"main.py").touch()

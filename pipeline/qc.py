@@ -681,7 +681,8 @@ def _frontier_run(md, cur_ver, prefer=None, task=None):
     同一档下先认登记名、再认显式登记的网关别名——两条路由实测是同一个后端模型。"""
     trials = [e for e in md if task and codex_profile.valid_entry(e, task.task_id, cur_ver)]
     best = max(trials, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
-    compatible = task and (task.card.get("evaluation") or {}).get("codexProfile") == codex_profile.PROFILE
+    declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
+    compatible = declared is None or declared == codex_profile.PROFILE
     if compatible and prefer != VISION_TOOLSET and codex_profile.QUALIFIED and trials:
         from n7_codex import tree_hash
         from pathlib import Path
