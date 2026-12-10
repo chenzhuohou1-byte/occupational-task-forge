@@ -95,6 +95,7 @@ def main():
               "ALE_RUNS_DIR": os.path.join(ROOT, ".ci-runs"),
               "N7_TASK": "demo-procurement-tally-001"})[0],
         _run("难度分级/用途闸门自测", ["tests/test_gates.py"])[0],
+        _run("Codex 原件回放与定级", ["tests/test_codex_n7.py"])[0],
         _run("网关 token 参数兼容自测", ["tests/test_llm_gateway.py"])[0],
         _run("规模/软件提示自测", ["tests/test_realism.py"])[0],
         # 考生 run_python 的 docker 后端：纯函数部分处处跑；真容器部分本机有 docker 且考生镜像
