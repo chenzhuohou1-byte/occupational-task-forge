@@ -15,7 +15,7 @@ from . import codex_profile, harness
 # §6.3.1 考生模型（2026-11-16）。两档管法不同：
 #   便宜档只切 L1 一刀，名单里的模型任选（值是准入日期，准入前要过锚点对齐）；一道题有几个
 #   便宜模型的测量就**合并跑数**算满分率，不挑最好看的那条 —— 防挑模型，也顺带压 3 跑噪声。
-#   前沿档切 L2/L3/L4 三级，同一时刻只认一个：换模型＝在 FRONTIER_RULERS 末尾追加，旧行不改不删，
+#   网关前沿标尺按版本追加。独立 Codex 考场按签名及校准版本单独登记，见 codex_profile。
 #   老题上旧前沿档的测量照认、明细记用的哪一版，不全量重测。
 CHEAP_MODELS = {                        # measuredDifficulty.model 的小写形式 → 准入日期
     "glm-5.3-flash": "2026-10-16",
@@ -32,7 +32,7 @@ FRONTIER_RULERS = (
     {"id": "frontier-v2", "since": "2026-12-02", "model": "gpt-6.1-sol",
      "aliases": ("gpt-6.1-sol-满血版",)},
 )
-FRONTIER_MODEL = FRONTIER_RULERS[-1]["model"]   # 现行前沿档（网关实收名），新测量一律用它
+FRONTIER_MODEL = FRONTIER_RULERS[-1]["model"]   # 网关考法的默认模型；独立 Codex 考场另行选取。
 L1_FLOOR = 2.0 / 3 - 1e-9               # 便宜档满分率 ≥ 2/3 → L1（便宜档只用来切这一刀）
 # 前沿档两刀按 ALE 论文的严格通过率刻度（§6.3）：最难层 Last-Exam 0–9%、全谱层 Full-Spectrum 13–20%
 L4_CEIL = 0.10 + 1e-9                   # 前沿档满分率 ≤ 10% → L4（≈ ALE Last-Exam）
