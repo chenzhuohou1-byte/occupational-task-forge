@@ -49,9 +49,10 @@ class CodexN7(unittest.TestCase):
         return qc.difficulty_tier(self.task)[1]
 
     def test_replay(self):
+        (self.slot / "output").rmdir()
         self.assertTrue(runner.replay(self.task, self.folder)["_partial"])
         harness.golden_solver(self.task, str(self.slot))
-        runner.save(self.slot / "result.json", runner.judge(self.task, self.slot))
+        # Reuse an archived complete answer after a judge outage.
         report = runner.replay(self.task, self.folder)
         self.assertTrue(n7_run.complete_report(report))
         self.assertEqual(report["entry"]["fullPassRate"], 1)

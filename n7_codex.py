@@ -155,7 +155,9 @@ def run_slot(task, slot, prompt):
         (work / "software").mkdir(exist_ok=True)
         candidate(work, slot, prompt, runtime(work))
         tree_hash(work / "output")
-        shutil.copytree(work / "output", slot / "output")
+        archived = slot / "output.partial"
+        shutil.copytree(work / "output", archived)
+        archived.rename(slot / "output")
     row = judge(task, slot)
     save(slot / "result.json", row)
     return row
