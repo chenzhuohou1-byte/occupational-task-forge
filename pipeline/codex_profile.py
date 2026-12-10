@@ -13,7 +13,10 @@ PROFILE = "codex-macos-sci-v1"
 CLI_VERSION = "codex-cli 0.174.0-alpha.17"
 BUDGET = {"reasoningEffort": "high", "wallSeconds": 1500, "runtime": "macos-arm64-py3.12-sci-v3"}
 # Register PROFILE -> {ruler, publicKey} with the reviewed anchor results.
-QUALIFIED = {}
+QUALIFIED = {
+    PROFILE: {"ruler": "frontier-v3",
+              "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBdupFxTKgtZCiYvxbum1rvYh6GQHIIC/VH2BxbBRR+j ale-n7-codex-macos-sci-v1"},
+}
 
 
 def digest(value):
