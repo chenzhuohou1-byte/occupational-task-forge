@@ -119,6 +119,9 @@ def candidate(work, slot, prompt, paths):
 
 def completed_thread(slot):
     events = [json.loads(line) for line in (slot / "events.jsonl").read_text().splitlines() if line.strip()]
+    other_tools = {"mcp_tool_call", "collab_tool_call", "web_search", "image_generation"}
+    if any(e.get("item", {}).get("type") in other_tools for e in events):
+        raise ValueError("tool outside the candidate profile")
     if not any(item.get("type") == "command_execution" and item.get("exit_code") == 0
                and "ALE-SCI-V3-READY" in item.get("aggregated_output", "")
                for e in events for item in [e.get("item", {})]):
@@ -133,7 +136,10 @@ def completed_thread(slot):
 def judge(task, slot):
     output_hash = tree_hash(slot / "output")
     thread = completed_thread(slot)
-    judged = harness.evaluate(task, str(slot))
+    # Some scorers execute the submitted program. Keep the original answer immutable on replay.
+    with tempfile.TemporaryDirectory(prefix="ale_codex_judge_") as tmp:
+        shutil.copytree(slot / "output", Path(tmp) / "output")
+        judged = harness.evaluate(task, tmp)
     raw = judged.raw
     if (judged.fault or type(raw.get("passed")) is not bool or
             type(raw.get("score")) not in (int, float) or not 0 <= raw["score"] <= 1):
