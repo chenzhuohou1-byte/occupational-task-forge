@@ -150,6 +150,56 @@ def _dir_layout(tmp):
         check("多份会话记录" in str(e), "同一轮匹配到两份会话记录 → 拒绝，不猜")
 
 
+GRADER_BIN = r'''
+import argparse, json, os
+p = argparse.ArgumentParser(); p.add_argument("candidate"); p.add_argument("--ref"); p.add_argument("--out")
+a = p.parse_args()
+def rb(d, f):
+    try: return open(os.path.join(d, f), "rb").read()
+    except Exception: return None
+def rd(d, f):
+    try: return json.load(open(os.path.join(d, f)))
+    except Exception: return None
+rows = [{"id": "B1", "weight": 60, "passed": rb(a.candidate, "scan.bin") == rb(a.ref, "scan.bin")},
+        {"id": "V1", "weight": 40, "passed": (rd(a.candidate, "answer.json") or {}).get("V1") == rd(a.ref, "answer.json")["V1"]}]
+for r in rows: r["score"] = r["weight"] if r["passed"] else 0
+json.dump({"status": "SCORED", "score": sum(r["score"] for r in rows), "max_score": 100,
+           "failed": [r["id"] for r in rows if not r["passed"]], "rows": rows}, open(a.out, "w"))
+'''
+
+
+def _binary_floor(tmp):
+    """二进制交付：合成档原样留下 scan.bin → 不适用；random 夹具必须是改过二进制的原生假答案。"""
+    pkg = os.path.join(tmp, "pkg_bin")
+    _w(os.path.join(pkg, "agent", "任务描述.md"), "把结果放到 `deliverables/`。")
+    _w(os.path.join(pkg, "agent", "任务信息.md"), "| 文件 | 说明 |\n|---|---|\n| input/规范.md | 规范 |\n")
+    _w(os.path.join(pkg, "agent", "input", "规范.md"), "# 规范\n")
+    _w(os.path.join(pkg, "evaluator", "Rubrics", "grade.py"), GRADER_BIN)
+    for d, v in (("reference", "Tumor"), ("neg_fixture", "Stroma")):
+        _w(os.path.join(pkg, "evaluator", d, "answer.json"), json.dumps({"V1": v}))
+        with open(os.path.join(pkg, "evaluator", d, "scan.bin"), "wb") as f:
+            f.write(b"\x89\xff\xfe\x00golden-pixels")
+    conf = _conf(gates=())
+    conf["bridge"]["core"] = []
+    out = os.path.join(tmp, "tasks", "toy_bin")
+    expert_bridge.build(pkg, conf, out)
+    t = tasks.load_task(out)
+    ok8, d8 = qc.n8_floor_audit(t)
+    ref = d8.get("程序化合成假答案(不适用:二进制交付原样留下)") or {}
+    check(not ok8 and "逐字节相同" in d8.get("说明", "") and ref.get("原样留下的二进制交付") == ["scan.bin"]
+          and abs(ref.get("得分(仅参考)", 0) - 0.6) < 1e-9 and "程序化合成假答案" not in d8["各档地板"],
+          "二进制交付原样留在 random 夹具 → N8 不过；合成档不计入地板、得分 0.6 只作参考：%s" % d8)
+    with open(os.path.join(out, "assets", "reference", "fixtures", "output_test_random", "scan.bin"), "wb") as f:
+        f.write(b"\x89\xff\xfe\x00native-fake")
+    ok8, d8 = qc.n8_floor_audit(t)
+    check(ok8 and d8["floor_score"] == 0.0 and d8["地板类型"] == "作者random夹具",
+          "random 夹具换成改过二进制的原生假答案、判 0 → N8 过：%s" % d8.get("说明"))
+    os.remove(os.path.join(out, "assets", "reference", "fixtures", "output_test_random", "scan.bin"))
+    ok8, d8 = qc.n8_floor_audit(t)
+    check(not ok8 and "缺二进制交付" in d8.get("说明", ""),
+          "random 夹具缺二进制交付 → N8 不过（缺文件被硬闸门压成 0 也不算数）：%s" % d8.get("说明"))
+
+
 def main():
     print("[外部专家题桥接]")
     tmp = tempfile.mkdtemp(prefix="expert_bridge_test_")
@@ -221,6 +271,7 @@ def main():
               and entry["measuredAt"] == "2026-11-03" and entry["scorerVersion"] == "toy-1",
               "测量条目：external:toy、2 轮、满分率 0.5、日期取最晚开跑日：%s" % entry)
         _dir_layout(tmp)
+        _binary_floor(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if FAILURES:

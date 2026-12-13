@@ -367,11 +367,17 @@ def n8_floor_audit(task, floor=0.0):
     之所以要②：作者造的地板证不了作者自己判分器的清白。「行键列被计进分母、
     照抄题面清单白拿约一成」这个缺陷在两条数据上各出现一次、两次都靠人工发现。
 
+    ②对二进制交付（xlsx/tif/wav/zip/blend…）无能为力：`floor.synthesize` 读不成文本就原样
+    留下，合成出来的「假答案」在这些文件上就是标准答案，得高分不说明判分器送分。golden
+    里只要有一个交付被原样留下，②就记「不适用」、分数只作参考，地板改由①承担，且①必须是
+    按格式写的原生假答案：这些二进制文件在夹具里必须存在、且与标准答案逐字节不同。
+
     可执行范式（§9.5）走 `_n8_floor_executable`：地板=伪造全通过自报 + 空交付。
     """
     if _is_executable(task):
         return _n8_floor_executable(task, floor)
     probes = []
+    problems = []
 
     fx = os.path.join(task.dir, "assets", "reference", "fixtures", "output_test_random")
     if os.path.isdir(fx):
@@ -382,25 +388,71 @@ def n8_floor_audit(task, floor=0.0):
         probes.append(("空解(缺random夹具,证据不完整)",
                        harness.run_task(task, solver=harness.empty_solver).score))
 
+    synth = {}
+
+    def synth_solver(task_, work_dir):
+        from . import floor as floor_mod
+        harness.golden_solver(task_, work_dir)
+        out = os.path.join(work_dir, "output")
+        synth["golden"] = _tree_sha256(out)
+        touched = floor_mod.synthesize(out)
+        synth["binary"] = sorted(set(synth["golden"]) - set(touched))
+
+    synth_ref = None
     try:
-        probes.append(("程序化合成假答案",
-                       harness.run_task(task, solver=harness.synth_floor_solver).score))
+        synth_score = harness.run_task(task, solver=synth_solver).score
     except Exception as e:  # noqa: BLE001 合成地板跑不起来要显式记下，不能静默跳过
         probes.append(("程序化合成假答案(未能运行:%s)" % type(e).__name__, None))
+    else:
+        binary = synth.get("binary") or []
+        if not binary:
+            probes.append(("程序化合成假答案", synth_score))
+        else:
+            synth_ref = {"得分(仅参考)": synth_score, "原样留下的二进制交付": binary}
+            if not os.path.isdir(fx):
+                problems.append("交付含二进制文件，必须有作者 random 夹具（按格式写的原生假答案）")
+            else:
+                fx_hash = _tree_sha256(fx)
+                missing = [p for p in binary if p not in fx_hash]
+                same = [p for p in binary if fx_hash.get(p) == synth["golden"][p]]
+                if missing:
+                    problems.append("作者 random 夹具缺二进制交付：%s" % missing)
+                if same:
+                    problems.append("作者 random 夹具里这些文件与标准答案逐字节相同，不是假答案：%s" % same)
 
     scored = [(k, v) for k, v in probes if isinstance(v, (int, float))]
     worst_kind, worst = max(scored, key=lambda kv: kv[1])
-    ok = worst <= floor and len(scored) == len(probes)
+    ok = worst <= floor and len(scored) == len(probes) and not problems
     detail = {"task_id": task.task_id, "floor_score": worst, "地板类型": worst_kind,
               "各档地板": {k: v for k, v in probes}, "通过": ok}
-    if worst > floor:
-        detail["说明"] = "%s 得分 %.4f 过高：判分器白送分，需修（结构对、值全错也该是 0）" % (
-            worst_kind, worst)
+    if synth_ref:
+        detail["程序化合成假答案(不适用:二进制交付原样留下)"] = synth_ref
+    if worst > floor or problems:
+        notes = ["%s 得分 %.4f 过高：判分器白送分，需修（结构对、值全错也该是 0）" % (
+            worst_kind, worst)] if worst > floor else []
+        detail["说明"] = "；".join(problems + notes)
     elif len(scored) != len(probes):
         detail["说明"] = "地板证据不完整：有探针没跑起来"
+    elif synth_ref:
+        detail["说明"] = "交付含二进制文件，合成档不适用；作者原生假答案得 0，且二进制交付均已改写"
     else:
         detail["说明"] = "两档地板都为 0，判分器不给「格式对内容错」送分"
     return ok, detail
+
+
+def _tree_sha256(root):
+    """目录下每个文件的 sha256，键为相对路径（统一用 /）。"""
+    import hashlib
+    out = {}
+    for dirpath, _, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(dirpath, fn)
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            out[os.path.relpath(p, root).replace(os.sep, "/")] = h.hexdigest()
+    return out
 
 
 # ===== 可执行产物范式分支（executable_artifact，判分契约 §9.5）=====
