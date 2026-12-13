@@ -255,7 +255,13 @@ def build(pkg, conf, out_dir, force=False):
     _copytree(os.path.join(ref, b["negFixture"]), os.path.join(fx, "output_test_partial"))
     _copytree(os.path.join(ref, b["golden"]), os.path.join(fx, "output_test_random"))
     from . import floor
-    floor.synthesize(os.path.join(fx, "output_test_random"))
+    rnd = os.path.join(fx, "output_test_random")
+    touched = set(floor.synthesize(rnd))
+    left = sorted(os.path.relpath(os.path.join(r, f), rnd) for r, _, fs in os.walk(rnd) for f in fs
+                  if os.path.relpath(os.path.join(r, f), rnd) not in touched)
+    if left:
+        print("提示：random 夹具里 %d 个二进制交付原样未改（%s…），qc N8 不会认，"
+              "需换成按格式写的原生假答案" % (len(left), left[:3]), file=sys.stderr)
     with open(os.path.join(out_dir, "main.py"), "w", encoding="utf-8") as f:
         f.write(SHIM_MAIN)
 
