@@ -160,7 +160,8 @@ def rb(d, f):
 def rd(d, f):
     try: return json.load(open(os.path.join(d, f)))
     except Exception: return None
-rows = [{"id": "B1", "weight": 60, "passed": rb(a.candidate, "scan.bin") == rb(a.ref, "scan.bin")},
+rows = [{"id": "G1", "weight": 5, "passed": rd(a.candidate, "answer.json") is not None},
+        {"id": "B1", "weight": 55, "passed": rb(a.candidate, "scan.bin") == rb(a.ref, "scan.bin")},
         {"id": "V1", "weight": 40, "passed": (rd(a.candidate, "answer.json") or {}).get("V1") == rd(a.ref, "answer.json")["V1"]}]
 for r in rows: r["score"] = r["weight"] if r["passed"] else 0
 json.dump({"status": "SCORED", "score": sum(r["score"] for r in rows), "max_score": 100,
@@ -179,7 +180,7 @@ def _binary_floor(tmp):
         _w(os.path.join(pkg, "evaluator", d, "answer.json"), json.dumps({"V1": v}))
         with open(os.path.join(pkg, "evaluator", d, "scan.bin"), "wb") as f:
             f.write(b"\x89\xff\xfe\x00golden-pixels")
-    conf = _conf(gates=())
+    conf = _conf(gates=("G1",))
     conf["bridge"]["core"] = []
     out = os.path.join(tmp, "tasks", "toy_bin")
     expert_bridge.build(pkg, conf, out)
@@ -192,8 +193,16 @@ def _binary_floor(tmp):
     with open(os.path.join(out, "assets", "reference", "fixtures", "output_test_random", "scan.bin"), "wb") as f:
         f.write(b"\x89\xff\xfe\x00native-fake")
     ok8, d8 = qc.n8_floor_audit(t)
-    check(ok8 and d8["floor_score"] == 0.0 and d8["地板类型"] == "作者random夹具",
-          "random 夹具换成改过二进制的原生假答案、判 0 → N8 过：%s" % d8.get("说明"))
+    check(ok8 and d8["floor_score"] == 0.0 and d8["地板类型"] == "作者random夹具"
+          and d8.get("作者random夹具已扣硬闸门自带分") == 0.05,
+          "random 夹具换成改过二进制的原生假答案，只拿到硬闸门 G1 自带的 5 分 → 扣掉后 0 → N8 过：%s" % d8)
+    ans = os.path.join(out, "assets", "reference", "fixtures", "output_test_random", "answer.json")
+    keep = open(ans).read()
+    _w(ans, json.dumps({"V1": "Tumor"}))
+    ok8, d8 = qc.n8_floor_audit(t)
+    check(not ok8 and abs(d8["floor_score"] - 0.4) < 1e-9,
+          "闸门分只扣闸门项：非闸门项 V1 拿分照样判 N8 不过：%s" % d8.get("说明"))
+    _w(ans, keep)
     os.remove(os.path.join(out, "assets", "reference", "fixtures", "output_test_random", "scan.bin"))
     ok8, d8 = qc.n8_floor_audit(t)
     check(not ok8 and "缺二进制交付" in d8.get("说明", ""),

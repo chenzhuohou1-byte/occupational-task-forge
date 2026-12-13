@@ -380,10 +380,11 @@ def n8_floor_audit(task, floor=0.0):
     problems = []
 
     fx = os.path.join(task.dir, "assets", "reference", "fixtures", "output_test_random")
+    gate_allow = 0.0
     if os.path.isdir(fx):
-        probes.append(("作者random夹具",
-                       harness.run_task(task, solver=harness.fixture_solver(
-                           "output_test_random")).score))
+        r_fx = harness.run_task(task, solver=harness.fixture_solver("output_test_random"))
+        gate_allow = _gate_allowance(task, r_fx)
+        probes.append(("作者random夹具", None if r_fx.score is None else round(r_fx.score - gate_allow, 4)))
     else:
         probes.append(("空解(缺random夹具,证据不完整)",
                        harness.run_task(task, solver=harness.empty_solver).score))
@@ -427,6 +428,8 @@ def n8_floor_audit(task, floor=0.0):
               "各档地板": {k: v for k, v in probes}, "通过": ok}
     if synth_ref:
         detail["程序化合成假答案(不适用:二进制交付原样留下)"] = synth_ref
+    if gate_allow:
+        detail["作者random夹具已扣硬闸门自带分"] = gate_allow
     if worst > floor or problems:
         notes = ["%s 得分 %.4f 过高：判分器白送分，需修（结构对、值全错也该是 0）" % (
             worst_kind, worst)] if worst > floor else []
@@ -438,6 +441,17 @@ def n8_floor_audit(task, floor=0.0):
     else:
         detail["说明"] = "两档地板都为 0，判分器不给「格式对内容错」送分"
     return ok, detail
+
+
+def _gate_allowance(task, result):
+    """桥接题的硬闸门项若本身带权重（如 0064 的 M01/M02/M18 各 2 分），结构合法的假答案必然过闸门、
+    拿到这几分，躲不掉也不说明送分。返回已过闸门项的权重占满分的比例，N8 从作者 random 夹具得分里扣掉。"""
+    gates = set(((task.card.get("evaluation") or {}).get("bridge") or {}).get("hardGates") or [])
+    rows = [x for x in (result.details or []) if isinstance(x, dict) and isinstance(x.get("weight"), (int, float))]
+    total = sum(x["weight"] for x in rows)
+    if not gates or not total:
+        return 0.0
+    return round(sum(x["weight"] for x in rows if x.get("path") in gates and x.get("correct")) / total, 4)
 
 
 def _tree_sha256(root):
