@@ -17,6 +17,7 @@ QUALIFIED = {
     PROFILE: {"ruler": "frontier-v3",
               "publicKeys": {
                   "original-runner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBdupFxTKgtZCiYvxbum1rvYh6GQHIIC/VH2BxbBRR+j ale-n7-codex-macos-sci-v1",
+                  "Nora-ann": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIXUekbnV27+FD9ZGDWBsu3JMCpOqNSJSPd9V212O6LB ale-n7-codex",
               }},
 }
 
