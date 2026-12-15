@@ -751,12 +751,12 @@ def _frontier_run(md, cur_ver, task=None):
     回落到它时按 §6.3 降推定并提示重测；看图预算本身也还没转正，验签只返回
     `codex-frontier-vision-pilot`，由 `_external_hedge` 降推定。"""
     need_vision = bool(((task.card.get("evaluation") or {}).get("visionRequired"))) if task else False
-    trials = [e for e in md if task and codex_profile.valid_entry(
-        e, task.task_id, cur_ver, codex_profile.PROFILE, vision=need_vision)]
+    trials = [e for e in md if task and not codex_profile.is_legacy(e)
+              and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE, vision=need_vision)]
     # 看图题只有文本预算的 Codex 测量时不能直接判「未测」：按 §6.3 仍给级、降推定并提示重测。
     fallback = [] if not need_vision else [
-        e for e in md if task and codex_profile.valid_entry(
-            e, task.task_id, cur_ver, codex_profile.PROFILE, vision=False)]
+        e for e in md if task and not codex_profile.is_legacy(e)
+        and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE, vision=False)]
     best = max(trials or fallback, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
     compatible = declared is None or codex_profile.canonical(declared) == codex_profile.PROFILE

@@ -72,6 +72,11 @@ def profile_of(entry):
     return canonical(entry.get("profile"))
 
 
+def is_legacy(entry):
+    """旧看图试点批次：只用于回放既有 campaign，不参与 qc 的测量选择。"""
+    return entry.get("profile") == LEGACY_VISION_PROFILE
+
+
 def has_vision(entry):
     """这条测量是否在看图预算下跑的（证据仍要看每轮 `vision` 摘要）。"""
     value = entry.get("budget")

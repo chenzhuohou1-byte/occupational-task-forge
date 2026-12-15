@@ -158,6 +158,8 @@ class CodexN7(unittest.TestCase):
         legacy = {**vision, "profile": profile.LEGACY_VISION_PROFILE, "toolset": profile.LEGACY_VISION_TOOLSET}
         self.assertTrue(profile.valid_entry(legacy, self.task.task_id, "1.0", profile.PROFILE, vision=True))
         self.assertEqual(profile.profile_of(legacy), profile.PROFILE)
+        self.assertTrue(profile.is_legacy(legacy))
+        self.assertIsNone(self.detail(legacy, vision=True)["tier"])
         self.assertIsNone(profile.profile_of({"profile": "codex-other-v9"}))
         # 像素路由：view_image 与 code 模式注入都算已登记，其余一律 unknown
         self.assertEqual(runner.route_of("image((await tools.view_image({path:'a.png'})).image_url)"),
