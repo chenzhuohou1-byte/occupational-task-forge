@@ -19,6 +19,7 @@ QUALIFIED = {
                   "z1641818653-blip": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFtwcASAN3Z4VbocVDwG12zIB1WpSUITOXYUmkOkNr9 z1641818653-blip ale-n7",
                   "original-runner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBdupFxTKgtZCiYvxbum1rvYh6GQHIIC/VH2BxbBRR+j ale-n7-codex-macos-sci-v1",
                   "reclear2621": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHpnRTMCR+hR9quuT09TJp1xrG6WxTlxiRKsEfX1JECB ale-n7-codex",
+                  "y6024980-jpg": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP74IO0TM6JGxJroEmkOnmNrQ+bz98XRWzshubG15FIh y6024980-jpg",
               }},
 }
 
