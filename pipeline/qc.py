@@ -741,15 +741,26 @@ def _first_specific(whys):
     return next((w for w in whys if not w.startswith("未测")), whys[0])
 
 
-def _frontier_run(md, cur_ver, prefer=None, task=None):
+def _frontier_run(md, cur_ver, task=None):
     """按现行前沿档 → 旧前沿档的顺序找测量，返回 (条目, 缺的原因, 版本 id)。
     现行前沿档有测量就用它；没有才退到旧的（老题保留旧前沿档的级别，§6.3.1）。
-    同一档下先认登记名、再认显式登记的网关别名——两条路由实测是同一个后端模型。"""
-    trials = [e for e in md if task and codex_profile.valid_entry(e, task.task_id, cur_ver)]
-    best = max(trials, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
+    同一档下先认登记名、再认显式登记的网关别名——两条路由实测是同一个后端模型。
+
+    看图题（`visionRequired=true`）仍走同一个 Codex 前沿档，只是要求每条测量带逐轮的
+    `vision` 送达证据（图像张数/路由/证据文件哈希）。只有文本预算的 Codex 测量不作数，
+    回落到它时按 §6.3 降推定并提示重测；看图预算本身也还没转正，验签只返回
+    `codex-frontier-vision-pilot`，由 `_external_hedge` 降推定。"""
+    need_vision = bool(((task.card.get("evaluation") or {}).get("visionRequired"))) if task else False
+    trials = [e for e in md if task and codex_profile.valid_entry(
+        e, task.task_id, cur_ver, codex_profile.PROFILE, vision=need_vision)]
+    # 看图题只有文本预算的 Codex 测量时不能直接判「未测」：按 §6.3 仍给级、降推定并提示重测。
+    fallback = [] if not need_vision else [
+        e for e in md if task and codex_profile.valid_entry(
+            e, task.task_id, cur_ver, codex_profile.PROFILE, vision=False)]
+    best = max(trials or fallback, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
-    compatible = declared is None or declared == codex_profile.PROFILE
-    if compatible and prefer != VISION_TOOLSET and codex_profile.QUALIFIED and trials:
+    compatible = declared is None or codex_profile.canonical(declared) == codex_profile.PROFILE
+    if compatible and codex_profile.QUALIFIED and trials:
         from n7_codex import tree_hash
         from pathlib import Path
         for entry in sorted(trials, key=lambda e: e["measuredAt"], reverse=True):
@@ -758,6 +769,7 @@ def _frontier_run(md, cur_ver, prefer=None, task=None):
                 if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
                     return entry, "", ruler
     whys = []
+    prefer = VISION_TOOLSET if need_vision else None
     for r in reversed(FRONTIER_RULERS):
         for name in (r["model"],) + tuple(r.get("aliases") or ()):
             e, why = _latest_agent_run(md, str(name).lower(), cur_ver, prefer)
@@ -765,7 +777,8 @@ def _frontier_run(md, cur_ver, prefer=None, task=None):
                 return e, "", r["id"]
             whys.append(why)
     if best:
-        return best, "", "codex-pilot"
+        # 没有通过签名/轮次门槛的 Codex 测量：仍参与定级，但版本标成未核验，由 _external_hedge 降推定。
+        return best, "", "codex-unverified"
     return None, _first_specific(whys), None
 
 
@@ -800,18 +813,27 @@ def _vision_hedge(need_vision, entries):
     （契约 §6.3 校准附注 4），只给推定级、提示按 agent-file-vision 重测。"""
     if not need_vision:
         return []
-    # 外部 agent 自带看图能力（zulu 读图片返回像素），且已由 _external_hedge 降推定，不再重复提示
-    bad = [n for n, e in entries if e and str(e.get("toolset")) != VISION_TOOLSET and (not _is_external(e) or e.get("toolset") == codex_profile.TOOLSET)]
-    return (["%s 不是看图考法（任务卡 visionRequired=true），失分可能来自看不见图，需按 %s 重测"
-             % ("/".join(bad), VISION_TOOLSET)] if bad else [])
+    # Codex 是否看图看预算 + 逐轮送达证据；网关看图考法与自带看图能力的其他外部 agent 不报。
+    bad = [n for n, e in entries if e and not (
+        (codex_profile.profile_of(e) == codex_profile.PROFILE and codex_profile.has_vision(e))
+        or str(e.get("toolset")) == VISION_TOOLSET
+        or _is_external(e))]
+    return (["%s 没有看图证据（任务卡 visionRequired=true），失分可能来自看不见图，需用看图工具重测"
+             % "/".join(bad)] if bad else [])
 
 
 def _external_hedge(entries, front_ver=None):
-    """外部 agent 的测量（§6.3 校准附注 6）：资格校准前只给推定级。"""
+    """外部 agent 的测量（§6.3 校准附注 6）：资格校准前只给推定级。
+
+    已登记标尺的 Codex 测量算有校准、不再提示；签名核验不通过时 front_ver 为 None，
+    也落回这里。"""
+    registered = {reg["ruler"] for reg in codex_profile.QUALIFIED.values()}
     ext = [(n, e) for n, e in entries if e and _is_external(e)
-           and not (n == "前沿档" and e.get("toolset") == codex_profile.TOOLSET
-                    and any(front_ver == reg["ruler"] for reg in codex_profile.QUALIFIED.values()))]
-    if any(e.get("toolset") == codex_profile.TOOLSET for _, e in ext):
+           and not (n == "前沿档" and codex_profile.profile_of(e) in codex_profile.QUALIFIED
+                    and front_ver in registered)]
+    if any(codex_profile.profile_of(e) in codex_profile.QUALIFIED for _, e in ext):
+        return ["Codex 试测：核对标尺锚点准入、任务运行环境声明、有效轮数及维护方签名"]
+    if any(str(e.get("toolset")) == codex_profile.TOOLSET for _, e in ext):
         return ["Codex 试测：核对标尺锚点准入、任务运行环境声明、有效轮数及维护方签名"]
     return (["%s 是外部 agent 测量（%s），该 agent 在锚点题上做资格校准之前只给推定级"
              % ("/".join(n for n, _ in ext), "/".join(sorted({str(e.get("toolset")) for _, e in ext})))]
@@ -853,7 +875,7 @@ def difficulty_tier(task):
     need_vision = bool((task.card.get("evaluation") or {}).get("visionRequired"))
     prefer = VISION_TOOLSET if need_vision else None
     cheap, cheap_why = _cheap_pool(md, cur_ver, prefer)
-    front, front_why, front_ver = _frontier_run(md, cur_ver, prefer, task)
+    front, front_why, front_ver = _frontier_run(md, cur_ver, task)
     base = {**base, "判分器版本": cur_ver,
             "便宜档": _md_row(cheap) if cheap else {"缺": cheap_why},
             "前沿档": {**_md_row(front), "前沿档版本": front_ver} if front else {"缺": front_why}}

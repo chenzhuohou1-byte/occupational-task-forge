@@ -12,18 +12,42 @@ TOOLSET = "external:codex-cli"
 PROFILE = "codex-macos-sci-v1"
 CLI_VERSION = "codex-cli 0.174.0-alpha.17"
 BUDGET = {"reasoningEffort": "high", "wallSeconds": 1500, "runtime": "macos-arm64-py3.12-sci-v3"}
-# Each approved operator supplies a public key. The private key stays on their machine.
-QUALIFIED = {
-    PROFILE: {"ruler": "frontier-v3",
-              "publicKeys": {
-                  "z1641818653-blip": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFtwcASAN3Z4VbocVDwG12zIB1WpSUITOXYUmkOkNr9 z1641818653-blip ale-n7",
-                  "original-runner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBdupFxTKgtZCiYvxbum1rvYh6GQHIIC/VH2BxbBRR+j ale-n7-codex-macos-sci-v1",
-                  "reclear2621": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHpnRTMCR+hR9quuT09TJp1xrG6WxTlxiRKsEfX1JECB ale-n7-codex",
-                  "y6024980-jpg": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP74IO0TM6JGxJroEmkOnmNrQ+bz98XRWzshubG15FIh y6024980-jpg",
-                  "Nora-ann": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIXUekbnV27+FD9ZGDWBsu3JMCpOqNSJSPd9V212O6LB ale-n7-codex",
-                  "BenZaiLIU": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnm+fiAUIvEsJjI8JmAnWfFWQsNbUA2AinzZfA5lmYg BenZaiLIU",
-              }},
+
+# 看图不是另一档考生：仍是同一个前沿档、同一个模型，只是题卡 visionRequired=true 时预算多一个
+# 内置 view_image。文本题继续用原 BUDGET，旧测量的 budget 逐字节仍成立；看图题用 VISION_BUDGET。
+# 与网关看图档的差别要钉死在预算里：Codex 把原图字节直传（不缩长边），view_image 只有 path
+# 一个参数（没有 crop），要裁切得先用 Pillow 写到 _scratch/。
+#
+# 平台事实（不写进预算，因为它对文本题同样成立、不是本档新增的考试条件）：
+# code 模式的 `image(dataURL)` 也是一条送图通路，`--disable view_image` 关不掉它。
+# 所以证据按「每张实际送达的图」归路由（view_image / code_mode），不按工具名猜；
+# 签名报告里每轮带 `vision` 摘要，qc 对 visionRequired 的题要求逐轮都有送达证据。
+VISION_BUDGET = {**BUDGET, "vision": {"tool": "view_image", "resize": "none", "crop": False,
+                                      "scopes": ["input", "output", "_scratch"]}}
+VISION_ROUTES = ("view_image", "code_mode")
+
+# 2026-12-15 本地试点批次用过的旧名/旧工具集，只用于回放既有 campaign；新跑一律写 PROFILE。
+LEGACY_VISION_PROFILE = "codex-macos-sci-vision-v1"
+LEGACY_VISION_TOOLSET = "external:codex-cli-vision"
+PROFILES = {
+    PROFILE: {"toolset": TOOLSET, "budgets": (BUDGET, VISION_BUDGET)},
+    LEGACY_VISION_PROFILE: {"toolset": LEGACY_VISION_TOOLSET, "budgets": (VISION_BUDGET,)},
 }
+_CANONICAL = {LEGACY_VISION_PROFILE: PROFILE}
+
+# Each approved operator supplies a public key. The private key stays on their machine.
+_PUBLIC_KEYS = {
+    "z1641818653-blip": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFtwcASAN3Z4VbocVDwG12zIB1WpSUITOXYUmkOkNr9 z1641818653-blip ale-n7",
+    "original-runner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBdupFxTKgtZCiYvxbum1rvYh6GQHIIC/VH2BxbBRR+j ale-n7-codex-macos-sci-v1",
+    "reclear2621": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHpnRTMCR+hR9quuT09TJp1xrG6WxTlxiRKsEfX1JECB ale-n7-codex",
+    "y6024980-jpg": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP74IO0TM6JGxJroEmkOnmNrQ+bz98XRWzshubG15FIh y6024980-jpg",
+    "Nora-ann": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIXUekbnV27+FD9ZGDWBsu3JMCpOqNSJSPd9V212O6LB ale-n7-codex",
+    "BenZaiLIU": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnm+fiAUIvEsJjI8JmAnWfFWQsNbUA2AinzZfA5lmYg BenZaiLIU",
+}
+QUALIFIED = {PROFILE: {"ruler": "frontier-v3", "publicKeys": _PUBLIC_KEYS}}
+# 看图预算暂不登记进 QUALIFIED：签名可验，但只标试测，qc 会降推定；等锚点对齐/契约准入
+# 后再决定是否转正。旧 `codex-macos-sci-vision-v1` 别名只用于回放既有 campaign。
+VISION_RULER = "codex-frontier-vision-pilot"
 
 
 def digest(value):
@@ -31,17 +55,72 @@ def digest(value):
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def matches(entry, task_id, version):
-    return (entry.get("model") == MODEL and entry.get("toolset") == TOOLSET
-            and entry.get("profile") == PROFILE and entry.get("cliVersion") == CLI_VERSION
+def budget(vision=False):
+    """同一前沿档的两套考试条件：文本题原预算，看图题多一条 view_image。"""
+    return VISION_BUDGET if vision else BUDGET
+
+
+def canonical(name):
+    """旧看图档名归一到当前前沿档；未登记的 profile 一律不认。"""
+    if name in _CANONICAL:
+        return _CANONICAL[name]
+    return name if name in PROFILES else None
+
+
+def profile_of(entry):
+    """条目自带 profile 的规范名；没登记过的 profile 一律不认（防止手改卡上的 toolset 混进定级）。"""
+    return canonical(entry.get("profile"))
+
+
+def has_vision(entry):
+    """这条测量是否在看图预算下跑的（证据仍要看每轮 `vision` 摘要）。"""
+    value = entry.get("budget")
+    return isinstance(value, dict) and isinstance(value.get("vision"), dict)
+
+
+def _row_vision_ok(row):
+    seen = row.get("vision")
+    if not isinstance(seen, dict):
+        return False
+    images, routes = seen.get("images"), seen.get("routes")
+    if type(images) is not int or images < 1:
+        return False
+    if not isinstance(routes, dict) or not routes:
+        return False
+    if any(name not in VISION_ROUTES for name in routes):
+        return False
+    if any(type(count) is not int or count < 0 for count in routes.values()):
+        return False
+    if sum(routes.values()) != images:
+        return False
+    return bool(re.fullmatch("[0-9a-f]{64}", str(seen.get("evidenceSHA256", ""))))
+
+
+def matches(entry, task_id, version, wanted=None, vision=None):
+    """`wanted` 只认规范 profile；`vision` 显式指定预算：True 只认看图，False 只认文本，
+    None 时按条目自己的预算校验（看图条目仍会在 valid_entry 里要求逐轮证据）。"""
+    declared = entry.get("profile")
+    found = profile_of(entry)
+    if wanted is not None:
+        wanted = canonical(wanted)
+        if wanted is None:
+            return False
+    if found is None or (wanted is not None and found != wanted):
+        return False
+    if vision is not None and bool(vision) != has_vision(entry):
+        return False
+    spec = PROFILES[declared]
+    return (entry.get("model") == MODEL and entry.get("toolset") == spec["toolset"]
+            and entry.get("cliVersion") == CLI_VERSION
             and entry.get("taskId") == task_id and entry.get("scorerVersion") == version
             and isinstance(entry.get("measuredAt"), str) and entry["measuredAt"]
-            and entry.get("budget") == BUDGET)
+            and entry.get("budget") in spec["budgets"])
 
 
-def valid_entry(entry, task_id, version):
-    if not matches(entry, task_id, version):
+def valid_entry(entry, task_id, version, wanted=None, vision=None):
+    if not matches(entry, task_id, version, wanted, vision):
         return False
+    need_vision = has_vision(entry) if vision is None else bool(vision)
     rows = entry.get("rounds")
     if not isinstance(rows, list) or not rows or type(entry.get("nRuns")) is not int or len(rows) != entry["nRuns"]:
         return False
@@ -55,6 +134,8 @@ def valid_entry(entry, task_id, version):
                 or not math.isfinite(score) or not 0 <= score <= 1
                 or not re.fullmatch("[0-9a-f]{64}", str(row.get("outputSHA256", "")))):
             return False
+        if need_vision and not _row_vision_ok(row):
+            return False
         threads.add(thread)
     return (bool(re.fullmatch("[0-9a-f]{64}", str(entry.get("taskSHA256", ""))))
             and entry.get("fullPassRate") == round(sum(r["passed"] for r in rows) / len(rows), 4)
@@ -66,7 +147,7 @@ def signable(entry):
 
 
 def verified_ruler(entry):
-    registration = QUALIFIED.get(PROFILE)
+    registration = QUALIFIED.get(profile_of(entry) or "")
     if not registration or not isinstance(entry.get("signature"), str):
         return None
     with tempfile.TemporaryDirectory(prefix="n7_verify_") as tmp:
@@ -80,4 +161,6 @@ def verified_ruler(entry):
                                     input=signable(entry), capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             return None
-    return registration["ruler"] if result.returncode == 0 else None
+    if result.returncode != 0:
+        return None
+    return VISION_RULER if has_vision(entry) else registration["ruler"]

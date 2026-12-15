@@ -1,12 +1,16 @@
-"""Blind Codex CLI text trials. Run locally, retain outputs and replay the task scorer offline."""
+"""Blind Codex CLI trials (text or vision). Run locally, retain outputs and replay the task scorer offline."""
 import argparse
 from datetime import datetime, timezone
+import base64
+import binascii
 import fcntl
 import hashlib
+import io
 import json
 import os
 import platform
 from pathlib import Path
+import re
 import shutil
 import shlex
 import signal
@@ -87,12 +91,12 @@ print("ALE-SCI-V3-READY")
 """
 
 
-def candidate(work, slot, prompt, paths):
+def candidate(work, slot, prompt, paths, vision=False):
     scratch = json.dumps(str(work / "_scratch"), ensure_ascii=False)
     fs = ('{":root"="deny",":minimal"="read",":slash_tmp"="deny",'
           '":workspace_roots"={"."="read","output"="write","_scratch"="write"},'
           + ",".join(json.dumps(str(path)) + '="read"' for path in paths) + '}')
-    cmd = ["codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
+    cmd = ["codex", "exec", "--ignore-user-config", "--ignore-rules",
            "--skip-git-repo-check", "--json", "-C", str(work), "--model", profile.MODEL,
            "-c", 'model_reasoning_effort="high"', "-c", 'approval_policy="never"',
            "-c", 'web_search="disabled"', "-c", "allow_login_shell=false",
@@ -100,22 +104,191 @@ def candidate(work, slot, prompt, paths):
            "-c", "permissions.exam.network.enabled=false", "-c", 'shell_environment_policy.inherit="none"',
            "-c", 'shell_environment_policy.set={PATH=' + json.dumps(str(work / "software") + ":/usr/bin:/bin")
            + ',TMPDIR=' + scratch + ',TMPPREFIX=' + json.dumps(str(work / "_scratch/zsh")) + '}']
+    if not vision:
+        # --ephemeral 不落 rollout；要看图的轮次必须留「模型确实看过图」的证据，所以照常落盘，
+        # 跑完由 collect_vision() 从 rollout 里取 view_image 调用，原图不复制进题包。
+        cmd.append("--ephemeral")
     for feature in ("apps", "plugins", "hooks", "computer_use", "browser_use", "in_app_browser",
                     "multi_agent", "image_generation", "memories", "shell_snapshot"):
         cmd.extend(["--disable", feature])
     env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "CODEX_HOME") if k in os.environ}
+    before = {p.name for p in _rollouts()} if vision else set()
     with (slot / "events.jsonl").open("w") as events, (slot / "cli.log").open("w") as log:
         proc = subprocess.Popen(cmd + ["-"], stdin=subprocess.PIPE, stdout=events, stderr=log,
                                 cwd=work, env=env, text=True, start_new_session=True)
         try:
-            proc.communicate(prompt, timeout=profile.BUDGET["wallSeconds"])
+            proc.communicate(prompt, timeout=profile.budget(vision)["wallSeconds"])
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
         if proc.returncode:
             raise ValueError("Codex exit %d (see cli.log)" % proc.returncode)
-    return completed_thread(slot)
+    thread = completed_thread(slot)
+    if vision:
+        collect_vision(slot, thread, before)
+    return thread
+
+
+def _rollouts():
+    root = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "sessions"
+    return sorted(root.rglob("rollout-*.jsonl")) if root.is_dir() else []
+
+
+def route_of(body):
+    """这张图是怎么进上下文的：view_image / code_mode / unknown。
+
+    Codex 的 `code` 工具（code_mode）能在 JS 里读 PNG、base64 后调宿主 `image(dataURL)`，
+    效果与 view_image 一样。模型还会先把这段逻辑 `store("view", …)` 存成命名函数，
+    之后只写 `load("view")` / `eval(...)` 调用 —— 所以这几类写法都归 code_mode。
+    只锁 view_image 的话，这条路会让「没看图」的证据变成假话，
+    因此每张送达的图都要归到一条已登记的来源上（`profile.VISION_ROUTES`）；
+    归不上的记 unknown，按故障处理。"""
+    if body is None:
+        return "unknown"
+    if "view_image" in body:
+        return "view_image"
+    if any(token in body for token in ("image(", "base64", "store(", "load(", "eval(")):
+        return "code_mode"
+    return "unknown"
+
+
+def vision_calls(paths):
+    """从 rollout 里还原本轮看图：每次 exec 请求了哪些路径、真正进了上下文几张图、各走哪条路。
+
+    三个陷阱，都不许糊弄过去：
+    ① 一次 exec 可以并行看多张图（`Promise.allSettled([tools.view_image…])`），
+       `custom_tool_call` 的条数 ≠ 看图次数；实际张数以送达的 `input_image` 块为准。
+    ② 并行读图时 `ImageView` 事件按完成顺序落盘，与请求顺序可能相反（本机实测就是反的），
+       所以**不把路径和图片按序号配对**，只分别记录：请求了哪几个文件、送达了几张图、各自尺寸与哈希。
+    ③ 像素不止 view_image 一条路：code 模式的 `image(dataURL)` 同样会把图送进上下文，
+       所以每张图按它所属的 `call_id` 归一次路由（见 `route_of`），不按工具名想当然。"""
+    bodies, delivered, viewed = {}, [], []
+    for path in paths:
+        for line in path.read_text().splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            payload = record.get("payload") or {}
+            kind = record.get("type")
+            if kind == "response_item" and payload.get("type") == "custom_tool_call":
+                bodies[payload.get("call_id")] = str(payload.get("input") or "")
+            elif kind == "response_item" and payload.get("type") == "custom_tool_call_output":
+                call = payload.get("call_id")
+                output = payload.get("output")
+                # 同一轮可能先落一条纯文本 output（如 "ok"），再落块列表；纯文本不是图，跳过即可。
+                # 只把「看起来是图但解不出来」当成测量故障，不能把正常文本误报成故障。
+                if output is None or isinstance(output, str):
+                    continue
+                if not isinstance(output, list):
+                    raise ValueError("vision run: malformed tool output for call %s" % call)
+                for out in output:
+                    if not isinstance(out, dict) or out.get("type") != "input_image":
+                        continue
+                    url = out.get("image_url")
+                    if not isinstance(url, str) or "," not in url:
+                        raise ValueError("vision run: malformed input_image for call %s" % call)
+                    try:
+                        raw = base64.b64decode(url.split(",", 1)[1], validate=True)
+                        from PIL import Image
+                        with Image.open(io.BytesIO(raw)) as im:
+                            width, height = im.width, im.height
+                    except (binascii.Error, ValueError, OSError) as exc:
+                        raise ValueError("vision run: malformed input_image for call %s: %s"
+                                         % (call, exc))
+                    delivered.append({"route": route_of(bodies.get(call)), "callId": call,
+                                      "bytes": len(raw), "width": width, "height": height,
+                                      "sha256": hashlib.sha256(raw).hexdigest()})
+            elif kind == "event_msg" and (payload.get("item") or {}).get("type") == "ImageView":
+                uri = (payload.get("item") or {}).get("path") or ""
+                viewed.append(uri[7:] if uri.startswith("file://") else uri)
+    return delivered, viewed, bodies
+
+
+def collect_vision(slot, thread, before):
+    """把本轮看过的图落成证据：请求路径、实际送达张数、每张的来源路由/宽高/字节/SHA-256。
+
+    `--json` 事件流不输出 view_image（它包在 code 的 exec 里），rollout 才有。
+    不复制原图、不把 base64 搬进题包 —— 只记「请求了哪些文件、真进了几张图、从哪条路进的」。
+    出现归不了路由的图（unknown）说明有没登记的通路，记故障而不是打勾。"""
+    new = [p for p in _rollouts() if p.name not in before]
+    # 只认本轮 thread 的 rollout；不能回落到「本轮新增的所有 rollout」——并发跑分时那会把
+    # 别人的图算到这一轮头上，证据就假了。
+    mine = [p for p in new if thread in p.name]
+    if not mine:
+        raise ValueError("vision run: no rollout found for thread %s" % thread)
+    images, viewed, bodies = vision_calls(mine)
+    if not images:
+        raise ValueError("vision run: the round never delivered an image to the model")
+    unknown = [i for i in images if i["route"] not in profile.VISION_ROUTES]
+    if unknown:
+        raise ValueError("vision run: %d image(s) arrived through an unregistered route %s"
+                         % (len(unknown), sorted({i["route"] for i in unknown})))
+    routes = {}
+    for image in images:
+        routes[image["route"]] = routes.get(image["route"], 0) + 1
+    # ImageView 事件只对应 view_image；code 模式送图不发这个事件，所以只有纯 view_image 轮次才对得上数
+    if set(routes) == {"view_image"} and len(viewed) != len(images):
+        raise ValueError("vision run: %d ImageView events but %d images delivered"
+                         % (len(viewed), len(images)))
+    execs = [{"paths": re.findall(r"view_image\(\{path:[`'\"]([^`'\"]+)", body)}
+             for body in bodies.values() if "view_image" in body]
+    save(slot / "view_image.json", {"images": len(images), "routes": dict(sorted(routes.items())),
+                                    "execCalls": len(execs),
+                                    "requested": [p for e in execs for p in e["paths"]],
+                                    "viewed": viewed, "delivered": images,
+                                    "rollout": [str(p) for p in mine]})
+
+
+def vision_summary(slot):
+    """一轮的看图证据摘要，进签名报告；`evidenceSHA256` 钉住 view_image.json 原件。
+
+    不能直接信文件里手写的 `images` / `routes`：从逐图记录重算张数与路由分布，再逐张检查
+    尺寸、字节数和哈希格式。缺项或自相矛盾就抛 ValueError，让 replay 记故障、不把这一轮
+    算作有效轮。没有证据文件返回 None。
+
+    报告里只放摘要，不把 base64/原图搬进卡片；评审需要复核时按摘要哈希对照批次目录里的
+    `view_image.json`。本地记录范围：round 目录只留 result.json / view_image.json /
+    events.jsonl / output/；rollout 留在 ~/.codex/sessions，仅用于生成摘要，不上传。
+    原始会话和图片不进题包、不进卡片；签署后可删除 view_image.json 里记录的 rollout。"""
+    path = slot / "view_image.json"
+    if not path.is_file():
+        return None
+    raw = path.read_bytes()
+    try:
+        data = json.loads(raw.decode())
+    except ValueError as exc:
+        raise ValueError("vision evidence: invalid view_image.json: %s" % exc)
+    if not isinstance(data, dict):
+        raise ValueError("vision evidence: view_image.json is not an object")
+    delivered = data.get("delivered")
+    if not isinstance(delivered, list):
+        raise ValueError("vision evidence: delivered is missing or not a list")
+    routes = {}
+    for index, item in enumerate(delivered):
+        if not isinstance(item, dict):
+            raise ValueError("vision evidence: delivered[%d] is not an object" % index)
+        route = item.get("route")
+        if route not in profile.VISION_ROUTES:
+            raise ValueError("vision evidence: delivered[%d] has unregistered route %r" % (index, route))
+        for key in ("bytes", "width", "height"):
+            value = item.get(key)
+            if type(value) is not int or value <= 0:
+                raise ValueError("vision evidence: delivered[%d].%s is invalid" % (index, key))
+        if not re.fullmatch("[0-9a-f]{64}", str(item.get("sha256", ""))):
+            raise ValueError("vision evidence: delivered[%d].sha256 is invalid" % index)
+        routes[route] = routes.get(route, 0) + 1
+    declared_images = data.get("images")
+    if type(declared_images) is not int or declared_images != len(delivered):
+        raise ValueError("vision evidence: images=%r but delivered has %d"
+                         % (declared_images, len(delivered)))
+    declared_routes = data.get("routes")
+    if not isinstance(declared_routes, dict) or declared_routes != routes:
+        raise ValueError("vision evidence: routes=%r but delivered routes=%r"
+                         % (declared_routes, routes))
+    return {"images": len(delivered), "routes": routes,
+            "evidenceSHA256": hashlib.sha256(raw).hexdigest()}
 
 
 def completed_thread(slot):
@@ -149,7 +322,27 @@ def judge(task, slot):
             "score": raw["score"], "passed": raw["passed"]}
 
 
-def run_slot(task, slot, prompt):
+def exam_prompt(task, vision=None):
+    if vision is None:
+        vision = bool(task.card["evaluation"].get("visionRequired"))
+    head = ("独立完成任务，读取 input/，把成果写入 output/，临时文件写入 _scratch/。"
+            "开始前执行 software/check-runtime 验证环境；如果失败，报告错误并结束本轮。"
+            "使用 software/python3（Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、"
+            "GeoPandas、pyproj、openpyxl）。\n")
+    if not vision:
+        return head + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
+    # 看图题：同一个前沿档，预算多一个内置 view_image。它只有 path，没有 crop，也不缩长边；
+    # 题面里的 run_python / crop 参数在这个考场不存在，所以按预算改写这一段，不改题面本身。
+    swap = ("看图用内置 view_image（参数只有 path；input/、output/、_scratch/ 下的图片都可读，"
+            "原图按原尺寸直传，不缩长边，也没有 crop 参数）。需要裁剪或放大时，先用 "
+            "software/python3 + Pillow 把局部写到 _scratch/，再对裁好的文件调用 view_image。"
+            "算术与像素处理一律用 software/python3。\n")
+    return head + swap + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
+
+
+def run_slot(task, slot, prompt, vision=None):
+    if vision is None:
+        vision = bool(task.card["evaluation"].get("visionRequired"))
     slot.mkdir()
     with tempfile.TemporaryDirectory(prefix="ale_codex_") as tmp:
         work = Path(tmp).resolve()
@@ -160,19 +353,16 @@ def run_slot(task, slot, prompt):
         tree_hash(work)
         (work / "_scratch").mkdir()
         (work / "software").mkdir(exist_ok=True)
-        candidate(work, slot, prompt, runtime(work))
+        candidate(work, slot, prompt, runtime(work), vision)
         tree_hash(work / "output")
         archived = slot / "output.partial"
         shutil.copytree(work / "output", archived)
         archived.rename(slot / "output")
     row = judge(task, slot)
     save(slot / "result.json", row)
+    save(slot / "profile.json", {"profile": profile.PROFILE, "toolset": profile.TOOLSET,
+                                 "budget": profile.budget(vision), "vision": vision})
     return row
-
-
-def exam_prompt(task):
-    return ("独立完成任务，读取 input/，把成果写入 output/，临时文件写入 _scratch/。开始前执行 software/check-runtime 验证环境；如果失败，报告错误并结束本轮。使用 software/python3（Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、GeoPandas、pyproj、openpyxl）。\n"
-                  + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False))
 
 
 def replay(task, folder):
@@ -181,7 +371,8 @@ def replay(task, folder):
     if (not profile.matches(header, task.task_id, version)
             or tree_hash(Path(task.dir), task=True) != header["taskSHA256"]):
         raise ValueError("task contents, scorer or candidate profile changed")
-    if (folder / "prompt.txt").read_text() != exam_prompt(task):
+    vision = profile.has_vision(header)
+    if (folder / "prompt.txt").read_text() != exam_prompt(task, vision):
         raise ValueError("exam prompt changed")
     rows, faults = [], []
     for slot in sorted(folder.glob("round-*")):
@@ -196,6 +387,16 @@ def replay(task, folder):
         row = judge(task, slot)
         if row != json.loads((slot / "result.json").read_text()):
             raise ValueError("replayed result differs: %s" % slot.name)
+        if vision:
+            try:
+                seen = vision_summary(slot)
+                if seen is None:
+                    raise ValueError("missing view_image.json")
+            except ValueError as exc:
+                # 证据缺项或和汇总矛盾：这一轮不进有效轮，只记故障；不能拿它定级。
+                faults.append("%s: %s" % (slot.name, exc))
+                continue
+            row = {**row, "vision": seen}
         rows.append(row)
     n = len(rows)
     if type(header["requested"]) is not int or not 0 < header["requested"] or n > header["requested"]:
@@ -203,7 +404,7 @@ def replay(task, folder):
     entry = {k: v for k, v in header.items() if k != "requested"}
     entry.update(rounds=rows, nRuns=n, fullPassRate=round(sum(r["passed"] for r in rows)/n, 4) if n else None,
                  meanScore=round(sum(r["score"] for r in rows)/n, 4) if n else None)
-    if n and not profile.valid_entry(entry, task.task_id, version):
+    if n and not profile.valid_entry(entry, task.task_id, version, header["profile"], vision=vision):
         raise ValueError("invalid or duplicate trial")
     return {"task_id": task.task_id, "_partial": n != header["requested"], "_runsRequested": header["requested"],
             "_faults": faults, "entry": entry}
@@ -231,6 +432,36 @@ def check_setup(public_key):
     print("Registered key, CLI and local science runtime verified.")
 
 
+def probe_vision(public_key):
+    """看图预算的准入探针：跑一次真实的 view_image，确认模型在 exam 权限下能读到像素。"""
+    check_setup(public_key)
+    with tempfile.TemporaryDirectory(prefix="ale_codex_vision_") as tmp:
+        work = Path(tmp).resolve()
+        for name in ("input", "output", "_scratch", "software"):
+            (work / name).mkdir()
+        from PIL import Image, ImageDraw, ImageFont
+        image = Image.new("RGB", (420, 200), "white")
+        draw = ImageDraw.Draw(image)
+        try:
+            font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 120)
+        except OSError:
+            font = ImageFont.load_default()
+        draw.text((150, 30), "42", fill="black", font=font)
+        image.save(work / "input/probe.png")
+        with tempfile.TemporaryDirectory(prefix="ale_codex_vision_slot_") as slot_dir:
+            slot = Path(slot_dir)
+            grants = runtime(work)
+            prompt = ("用内置 view_image 读 input/probe.png，把看到的数字写入 output/answer.txt（只写数字）。"
+                      "开始前执行 software/check-runtime。")
+            candidate(work, slot, prompt, grants, vision=True)
+            answer = work / "output/answer.txt"
+            if not answer.is_file() or "42" not in answer.read_text():
+                raise ValueError("vision probe: the model did not report 42")
+            seen = json.loads((slot / "view_image.json").read_text())
+    print("Vision budget verified: view_image round-tripped (%d image(s), routes=%s)."
+          % (seen["images"], seen["routes"]))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("task", type=Path, nargs="?")
@@ -239,6 +470,8 @@ def main():
     action = p.add_mutually_exclusive_group()
     action.add_argument("--check-setup", type=Path, metavar="PUBLIC_KEY",
                         help="check registered public key and local runtime without a model call")
+    action.add_argument("--probe-vision", type=Path, metavar="PUBLIC_KEY",
+                        help="run one view_image round-trip to qualify the vision budget")
     action.add_argument("--replay", action="store_true")
     action.add_argument("--resume", action="store_true")
     p.add_argument("--sign-key", type=Path, help="sign the offline-replayed report using a registered operator SSH key")
@@ -247,6 +480,11 @@ def main():
         if args.task or args.campaign or args.sign_key:
             p.error("--check-setup takes only a public key")
         check_setup(args.check_setup)
+        return 0
+    if args.probe_vision:
+        if args.task or args.campaign or args.sign_key:
+            p.error("--probe-vision takes only a public key")
+        probe_vision(args.probe_vision)
         return 0
     if not args.task or not args.campaign:
         p.error("task and campaign are required")
@@ -264,17 +502,20 @@ def main():
 
 def campaign(task, folder, args):
     if not args.replay:
-        if args.runs < 1 or task.card["evaluation"].get("visionRequired"):
-            raise ValueError("requires macOS, a text task, and a positive number of trials")
+        if args.runs < 1:
+            raise ValueError("requires macOS and a positive number of trials")
         check_host()
+    vision = bool(task.card["evaluation"].get("visionRequired"))
     if not (args.replay or args.resume):
         header = dict(model=profile.MODEL, toolset=profile.TOOLSET, profile=profile.PROFILE,
-                      budget=profile.BUDGET, cliVersion=profile.CLI_VERSION, taskId=task.task_id,
+                      budget=profile.budget(vision), cliVersion=profile.CLI_VERSION, taskId=task.task_id,
                       measuredAt=datetime.now(timezone.utc).isoformat(), requested=args.runs,
                       scorerVersion=str(task.card["evaluation"]["scorerVersion"]), taskSHA256=tree_hash(Path(task.dir), task=True))
         save(folder / "campaign.json", header)
-        prompt = exam_prompt(task)
+        prompt = exam_prompt(task, vision)
         (folder / "prompt.txt").write_text(prompt)
+    header = json.loads((folder / "campaign.json").read_text())
+    vision = profile.has_vision(header)
     report = replay(task, folder)
     if not args.replay:
         prompt = (folder / "prompt.txt").read_text()
@@ -283,7 +524,7 @@ def campaign(task, folder, args):
         for i in range(report["_runsRequested"] - done):
             slot = folder / ("round-%03d" % (offset + i + 1))
             try:
-                run_slot(task, slot, prompt)
+                run_slot(task, slot, prompt, vision)
             except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 save(slot / "fault.json", {"reason": str(exc)})
                 break
