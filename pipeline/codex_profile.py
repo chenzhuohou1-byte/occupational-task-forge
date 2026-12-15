@@ -21,6 +21,7 @@ QUALIFIED = {
                   "reclear2621": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHpnRTMCR+hR9quuT09TJp1xrG6WxTlxiRKsEfX1JECB ale-n7-codex",
                   "y6024980-jpg": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP74IO0TM6JGxJroEmkOnmNrQ+bz98XRWzshubG15FIh y6024980-jpg",
                   "Nora-ann": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIXUekbnV27+FD9ZGDWBsu3JMCpOqNSJSPd9V212O6LB ale-n7-codex",
+                  "BenZaiLIU": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnm+fiAUIvEsJjI8JmAnWfFWQsNbUA2AinzZfA5lmYg BenZaiLIU",
               }},
 }
 
