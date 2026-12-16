@@ -80,8 +80,9 @@ def runtime(work, spec):
     return [python.resolve().parent.parent, packages.resolve()]
 
 
-def candidate(work, slot, prompt, paths, vision=False, budget=None):
+def candidate(work, slot, prompt, paths, vision=False, budget=None, spec=None):
     budget = budget or profile.budget(vision)
+    spec = spec or codex_runtime.get(codex_runtime.DEFAULT)
     scratch = json.dumps(str(work / "_scratch"), ensure_ascii=False)
     fs = ('{":root"="deny",":minimal"="read",":slash_tmp"="deny",'
           '":workspace_roots"={"."="read","output"="write","_scratch"="write"},'
@@ -114,7 +115,7 @@ def candidate(work, slot, prompt, paths, vision=False, budget=None):
                 proc.wait()
         if proc.returncode:
             raise ValueError("Codex exit %d (see cli.log)" % proc.returncode)
-    thread = completed_thread(slot)
+    thread = completed_thread(slot, spec["probe"]["marker"])
     if vision:
         collect_vision(slot, thread, before)
     return thread
@@ -183,6 +184,9 @@ def vision_calls(paths):
                         raw = base64.b64decode(url.split(",", 1)[1], validate=True)
                         from PIL import Image
                         with Image.open(io.BytesIO(raw)) as im:
+                            # 必须真正解码像素：只读头会让截断的 PNG 也“打开成功”，
+                            # 把没送达完整像素的片段算成有效图片。
+                            im.load()
                             width, height = im.width, im.height
                     except (binascii.Error, ValueError, OSError) as exc:
                         raise ValueError("vision run: malformed input_image for call %s: %s"
@@ -281,13 +285,14 @@ def vision_summary(slot):
             "evidenceSHA256": hashlib.sha256(raw).hexdigest()}
 
 
-def completed_thread(slot):
+def completed_thread(slot, marker=None):
     events = [json.loads(line) for line in (slot / "events.jsonl").read_text().splitlines() if line.strip()]
     other_tools = {"mcp_tool_call", "collab_tool_call", "web_search", "image_generation"}
     if any(e.get("item", {}).get("type") in other_tools for e in events):
         raise ValueError("tool outside the candidate profile")
+    marker = marker or codex_runtime.get(codex_runtime.DEFAULT)["probe"]["marker"]
     if not any(item.get("type") == "command_execution" and item.get("exit_code") == 0
-               and "ALE-SCI-V3-READY" in item.get("aggregated_output", "")
+               and any(line.strip() == marker for line in (item.get("aggregated_output") or "").splitlines())
                for e in events for item in [e.get("item", {})]):
         raise ValueError("missing successful in-sandbox Python probe")
     starts = [e["thread_id"] for e in events if e.get("type") == "thread.started"]
@@ -297,9 +302,9 @@ def completed_thread(slot):
     return starts[0]
 
 
-def judge(task, slot):
+def judge(task, slot, spec=None):
     output_hash = tree_hash(slot / "output")
-    thread = completed_thread(slot)
+    thread = completed_thread(slot, (spec or codex_runtime.get(codex_runtime.DEFAULT))["probe"]["marker"])
     # Some scorers execute the submitted program. Keep the original answer immutable on replay.
     with tempfile.TemporaryDirectory(prefix="ale_codex_judge_") as tmp:
         shutil.copytree(slot / "output", Path(tmp) / "output")
@@ -349,12 +354,12 @@ def run_slot(task, slot, prompt, vision=None, spec=None, budget=None):
         tree_hash(work)
         (work / "_scratch").mkdir()
         (work / "software").mkdir(exist_ok=True)
-        candidate(work, slot, prompt, runtime(work, spec), vision, budget)
+        candidate(work, slot, prompt, runtime(work, spec), vision, budget, spec)
         tree_hash(work / "output")
         archived = slot / "output.partial"
         shutil.copytree(work / "output", archived)
         archived.rename(slot / "output")
-    row = judge(task, slot)
+    row = judge(task, slot, spec)
     save(slot / "result.json", row)
     save(slot / "profile.json", {"profile": profile.PROFILE, "toolset": profile.TOOLSET,
                                  "budget": budget, "runtime": tag, "vision": vision})
@@ -381,8 +386,8 @@ def replay(task, folder):
                 faults.append(slot.name)
                 continue
             # A judge outage can leave a completed answer. Regrade it before buying a replacement.
-            save(slot / "result.json", judge(task, slot))
-        row = judge(task, slot)
+            save(slot / "result.json", judge(task, slot, spec))
+        row = judge(task, slot, spec)
         if row != json.loads((slot / "result.json").read_text()):
             raise ValueError("replayed result differs: %s" % slot.name)
         if vision:
@@ -467,7 +472,7 @@ def probe_vision(public_key):
             prompt = ("用内置 view_image 读 input/probe.png，把看到的数字写入 output/answer.txt（只写数字）。"
                       "开始前执行 software/check-runtime。")
             candidate(work, slot, prompt, grants, vision=True,
-                      budget=profile.budget(True, codex_runtime.DEFAULT))
+                      budget=profile.budget(True, codex_runtime.DEFAULT), spec=spec)
             answer = work / "output/answer.txt"
             if not answer.is_file() or "42" not in answer.read_text():
                 raise ValueError("vision probe: the model did not report 42")

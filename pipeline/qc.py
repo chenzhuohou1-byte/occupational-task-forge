@@ -769,10 +769,13 @@ def _frontier_run(md, cur_ver, task=None):
     best = max(trials or fallback, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
     compatible = declared is None or codex_profile.canonical(declared) == codex_profile.PROFILE
-    if compatible and codex_profile.QUALIFIED and trials:
+    # 正式测量优先：先看 Codex 文本/非试测档，再看网关正式标尺；看图试测（pilot）
+    # 只能在没有正式测量时兜底，不能因为 measuredAt 更新就把正式 L3 顶成 L4 推定。
+    formal_trials = [e for e in trials if not codex_profile.has_vision(e)]
+    if compatible and codex_profile.QUALIFIED and formal_trials:
         from n7_codex import tree_hash
         from pathlib import Path
-        for entry in sorted(trials, key=lambda e: e["measuredAt"], reverse=True):
+        for entry in sorted(formal_trials, key=lambda e: e["measuredAt"], reverse=True):
             if entry["nRuns"] >= FRONT_MIN_RUNS:
                 ruler = codex_profile.verified_ruler(entry)
                 if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
@@ -788,6 +791,15 @@ def _frontier_run(md, cur_ver, task=None):
             if e:
                 return e, "", r["id"]
             whys.append(why)
+    pilot_trials = [e for e in trials if codex_profile.has_vision(e)]
+    if compatible and codex_profile.QUALIFIED and pilot_trials:
+        from n7_codex import tree_hash
+        from pathlib import Path
+        for entry in sorted(pilot_trials, key=lambda e: e["measuredAt"], reverse=True):
+            if entry["nRuns"] >= FRONT_MIN_RUNS:
+                ruler = codex_profile.verified_ruler(entry)
+                if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
+                    return entry, "", ruler
     if best:
         # 没有通过签名/轮次门槛的 Codex 测量：仍参与定级，但版本标成未核验，由 _external_hedge 降推定。
         return best, "", "codex-unverified"

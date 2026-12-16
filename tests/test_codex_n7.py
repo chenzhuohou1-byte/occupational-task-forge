@@ -201,6 +201,14 @@ class CodexN7(unittest.TestCase):
                                                           "image_url":"data:image/png;base64,not-base64"}]}}))
         with self.assertRaisesRegex(ValueError, "malformed input_image"):
             runner.vision_calls([rollout])
+        # 只有 PNG 头、没有像素数据的截断片段不能算送达。
+        truncated = base64.b64encode(buf.getvalue()[:48]).decode()
+        rollout.write_text(json.dumps(
+            {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1",
+                                               "output":[{"type":"input_image",
+                                                          "image_url":"data:image/png;base64," + truncated}]}}))
+        with self.assertRaisesRegex(ValueError, "malformed input_image"):
+            runner.vision_calls([rollout])
 
     def test_vision_evidence_recomputed(self):
         # 汇总必须和逐图记录一致；空 delivered 却写 images=1 不能算有效证据。
@@ -286,6 +294,73 @@ class CodexN7(unittest.TestCase):
         prompt = runner.exam_prompt(self.task)
         self.assertIn("Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、"
                       "GeoPandas、pyproj、openpyxl", prompt)
+
+    def test_runtime_markers(self):
+        # 每个 runtime 的探针 marker 都要能通过；别的 marker 不能冒充。
+        tags = ("macos-arm64-py3.12-sci-v3", "macos-arm64-py3.12-bio-v2",
+                "macos-arm64-py3.12-ext-v3", "macos-arm64-py3.12-office-v1",
+                "macos-arm64-py3.12-power-v4", "macos-arm64-py3.11-neuro-v1",
+                "macos-arm64-py3.11-medical-v1")
+        for tag in tags:
+            marker = codex_runtime.get(tag)["probe"]["marker"]
+            events = copy.deepcopy(self.events)
+            events[1]["item"]["aggregated_output"] = marker
+            self.events_file.write_text("\n".join(map(json.dumps, events)))
+            self.assertEqual(runner.completed_thread(self.slot, marker), "thread-1")
+            with self.assertRaisesRegex(ValueError, "missing successful"):
+                runner.completed_thread(self.slot, marker + "-WRONG")
+        self.events_file.write_text("\n".join(map(json.dumps, self.events)))
+        with self.assertRaisesRegex(ValueError, "missing successful"):
+            runner.completed_thread(self.slot, "ALE-SCI")
+
+    def test_replay_non_default_runtime(self):
+        tag = "macos-arm64-py3.12-ext-v3"
+        spec = codex_runtime.get(tag)
+        self.task.card["evaluation"]["runtime"] = tag
+        header = {**self.header, "budget": profile.budget(False, tag),
+                  "taskSHA256": runner.tree_hash(Path(self.task.dir), task=True)}
+        runner.save(self.folder / "campaign.json", header)
+        (self.folder / "prompt.txt").write_text(runner.exam_prompt(self.task, False, spec))
+        harness.golden_solver(self.task, str(self.slot))
+        events = copy.deepcopy(self.events)
+        events[1]["item"]["aggregated_output"] = spec["probe"]["marker"]
+        self.events_file.write_text("\n".join(map(json.dumps, events)))
+        report = runner.replay(self.task, self.folder)
+        self.assertEqual(report["entry"]["nRuns"], 1)
+        self.assertEqual(report["entry"]["budget"]["runtime"], tag)
+
+    def test_formal_measurement_beats_pilot(self):
+        # 正式 v2 实测（哪怕更旧）必须压过更新的看图试测；两种排列都不许把 L3 顶成 L4 推定。
+        self.task.card["evaluation"]["visionRequired"] = True
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        rows = [{"thread": "p%d" % i, "outputSHA256": "a" * 64, "score": 0.0,
+                 "passed": False, "vision": seen} for i in range(10)]
+        pilot = dict(self.header, budget=profile.budget(True, codex_runtime.DEFAULT),
+                     rounds=rows, nRuns=10, fullPassRate=0, meanScore=0,
+                     measuredAt="2026-12-15")
+        formal = dict(model=qc.FRONTIER_MODEL, toolset=qc.VISION_TOOLSET,
+                      budget={"maxSteps": 30}, scorerVersion="1.0", nRuns=10,
+                      fullPassRate=0.2, meanScore=0.5, measuredAt="2020-01-01")
+        for entries in ([pilot, formal], [formal, pilot]):
+            hit, _why, ver = qc._frontier_run(entries, "1.0", self.task)
+            self.assertIs(hit, formal)
+            self.assertEqual(ver, "frontier-v2")
+
+    def test_invalid_runtime_is_not_default(self):
+        # 只有字段缺失才用默认；显式无效值不能被 `or DEFAULT` 吞掉。
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        entry = dict(self.header, rounds=[{"thread": "r1", "outputSHA256": "a" * 64,
+                                           "score": 0.0, "passed": False, "vision": seen}],
+                     nRuns=1, fullPassRate=0, meanScore=0)
+        for value in ("", None, False, 0, [], {}):
+            self.task.card["evaluation"]["runtime"] = value
+            self.assertEqual(codex_runtime.task_tag(self.task.card), value)
+            self.assertFalse(codex_runtime.codex_ok(value))
+            self.task.card["measuredDifficulty"] = [entry]
+            detail = qc.difficulty_tier(self.task)[1]
+            self.assertIn("不支持 Codex", detail["前沿档"]["缺"])
+        with self.assertRaises(ValueError):
+            runner.exam_prompt(self.task)
 
 
 if __name__ == "__main__":

@@ -31,9 +31,15 @@ def get(tag):
 
 
 def task_tag(card):
-    """任务卡声明的 runtime；缺省用注册表默认值（旧卡不迁移也继续有效）。"""
+    """任务卡声明的 runtime；只有字段缺失才用默认值。
+
+    显式写空串、null、false、0、空数组/空对象都是无效值，必须报错/缺测，
+    不能把 `or DEFAULT` 当成“没写”。旧卡不迁移时字段确实不存在，仍兼容默认值。
+    """
     evaluation = card.get("evaluation") or {}
-    return evaluation.get("runtime") or DEFAULT
+    if "runtime" not in evaluation:
+        return DEFAULT
+    return evaluation["runtime"]
 
 
 def require(tag):
