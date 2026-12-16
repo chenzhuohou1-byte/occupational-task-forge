@@ -27,12 +27,14 @@ N7_RUNS（2026-10-30 起）＝要凑够的**有效跑**数：某槽位补跑 N7_
 task_card.measuredDifficulty —— 原来全靠手抄，抄错/漏抄 qc 都发现不了。
 """
 import datetime
+import fcntl
 import json
 import os
 import sys
 import time
+from pathlib import Path
 
-from pipeline import agentsolve, codex_profile, qc, tasks, llm, vision
+from pipeline import agentsolve, codex_profile, frontier, qc, tasks, llm, vision
 from pipeline.config import PipelineConfig
 from pipeline.cost import CostTracker
 
@@ -207,10 +209,11 @@ def _preflight_selftest():
     print("[selftest] 开跑前检查：缺 env.sh / 超时 / max_tokens 拒跑，docker 与非代码工具集不误拦", file=sys.stderr)
 
 
-RESUME_KEYS = ("model", "toolset", "budget", "scorerVersion")
+RESUME_KEYS = ("model", "toolset", "budget", "scorerVersion", "profile", "taskSHA256",
+               "expectedResponseModel", "selectorConfig")
 
 
-def _load_resume(path, task_id, entry):
+def _load_resume(path, task_id, entry, requested=None):
     """读 N7_OUT 里的半截结果，返回 (runs, errors, 已完成槽位数, 已花费, 结构化故障)。
 
     旧文件（2026-10-30 前）没有 `_faults`，返回空表；放弃的槽位数照样能从
@@ -228,8 +231,17 @@ def _load_resume(path, task_id, entry):
         sys.exit("N7_RESUME：%s 的测量口径与本次不同（%s），不能拼接；换个 N7_OUT 重跑"
                  % (path, "、".join(diff)))
     runs = list(rep.get("_perRun") or [])
-    return (runs, list(rep.get("_errors") or []),
-            int(rep.get("_slotsDone", len(runs))), float(rep.get("_costRMB") or 0),
+    slots = rep.get("_slotsDone", len(runs))
+    if entry.get("expectedResponseModel"):
+        expected = entry["expectedResponseModel"]
+        if runs and (old.get("responseModel") != expected
+                     or any(r.get("responseModel") != expected for r in runs)):
+            sys.exit("N7_RESUME: missing or mismatched responseModel")
+        if requested is not None and (rep.get("_runsRequested") != requested or len(runs) > requested):
+            sys.exit("N7_RESUME: keep the original requested trial count")
+        if not old.get("pilot") or old.get("nRuns") != len(runs) or type(slots) is not int or not slots >= len(runs):
+            sys.exit("N7_RESUME: invalid pilot report")
+    return (runs, list(rep.get("_errors") or []), int(slots), float(rep.get("_costRMB") or 0),
             list(rep.get("_faults") or []))
 
 
@@ -334,6 +346,8 @@ def write_card(task, entry):
     只作展示与统计，这里不另写一份定级逻辑。定不出级时写 null。
     返回 (卡片是否被改写, 说明)。
     """
+    if frontier.not_for_grading(entry):
+        return False, "试测或提前筛退结果不可回填"
     if not entry.get("nRuns"):
         return False, "nRuns=0（全是测量故障），不回填"
     path = os.path.join(task.dir, "task_card.json")
@@ -492,7 +506,7 @@ def _trace_base(cfg, task, mode):
 
 
 def collect_runs(one, n_runs, st, fault_retry, max_abandoned, flush=None, before_call=None,
-                 log=None):
+                 log=None, policy="fixed"):
     """凑够 `n_runs` 个**有效跑**为止（2026-10-30 起的 N7_RUNS 语义）。
 
     每个槽位先跑一次，是测量故障（finish_reason=length / 504 / 断流…）就补跑，最多
@@ -508,6 +522,8 @@ def collect_runs(one, n_runs, st, fault_retry, max_abandoned, flush=None, before
     """
     log = log or (lambda m: print(m, file=sys.stderr))
     while len(st["runs"]) < n_runs:
+        if n_runs == 10 and frontier.screen(st["runs"], policy):
+            return False
         abandoned = st["slots_done"] - len(st["runs"])
         if abandoned >= max_abandoned:
             log("  ✗ 已放弃 %d 个槽位（上限 N7_MAX_ABANDONED=%d），停止：只凑到 %d/%d 个有效跑"
@@ -618,12 +634,13 @@ def main():
         with open(sys.argv[i + 1], encoding="utf-8") as f:
             rep = json.load(f)
         entry = dict(rep["entry"])
+        if frontier.not_for_grading(entry) or rep.get("_screen"):
+            sys.exit("试测或提前筛退结果不可回填")
         # 旧结果文件可能是 scorerVersion 修复前跑的（硬编码 "1.0"）。允许用
         # N7_SCORER_VERSION 显式重盖一次——必须人为确认"判分器真没改过"才该这么做，
         # 所以只认显式环境变量，绝不自动按卡上值悄悄改写别人的测量数字。
         forced = os.environ.get("N7_SCORER_VERSION")
         if entry.get("toolset") == codex_profile.TOOLSET or entry.get("model") == codex_profile.MODEL:
-            from pathlib import Path
             from n7_codex import replay
             task = resolve_task(cfg, rep["task_id"])
             verified = replay(task, Path(sys.argv[i + 1]).resolve().parent)
@@ -662,6 +679,46 @@ def main():
         _preflight_selftest()
         _resume_selftest()
         _collect_selftest()
+    profile_id = os.getenv("N7_PROFILE", "") if not selftest else ""
+    route = frontier.ROUTES.get(profile_id)
+    policy = os.getenv("N7_POLICY", "fixed") if profile_id else "fixed"
+    if (not selftest and cfg.llm.provider != "mock"
+            and cfg.llm.model.strip().lower().startswith("gpt-6.1-sol")):
+        sys.exit("6.1 网关已漂移，只保留历史结果；新试测请用 n7.py --list")
+    if profile_id:
+        if (not route or route.cli or route.model != cfg.llm.model or cfg.llm.provider != "openai"
+                or not route.response or not cfg.llm.api_key or not os.getenv("ALE_LLM_API_BASE")
+                or write or not os.getenv("N7_OUT") or not os.getenv("N7_TASK") or n_runs < 1
+                or os.getenv("N7_NO_TRACE") == "1" or os.getenv("N7_TRACE_DIR")
+                or os.getenv("N7_ALLOW_DEFAULTS") == "1" or os.getenv("N7_SCORER_VERSION")
+                or os.getenv("N7_MODE") != "agent" or policy not in ("fixed", "reject4")
+                or (policy == "reject4" and n_runs != 10)):
+            sys.exit("网关试测必须通过 n7.py 选择正确的路由、任务和输出，显式配置网关，不可回填")
+    if route:
+        out = Path(os.environ["N7_OUT"]).resolve()
+        if out.suffix != ".json" or out.exists() != (os.environ.get("N7_RESUME") == "1"):
+            sys.exit("试测要求 .json 输出；已有输出必须显式续跑")
+        task_path = Path(os.environ["N7_TASK"]).resolve()
+        if not (task_path / "task_card.json").is_file() or not (task_path / "main.py").is_file():
+            sys.exit("试测要求显式任务目录")
+        if task_path == out or task_path in out.parents or out in task_path.parents:
+            sys.exit("试测输出与任务目录必须分开")
+        # flock follows the lifetime of this runner, including an interrupted run.
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.with_name(out.name + ".lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit("试测输出正在被另一测量使用")
+            resume = os.environ.get("N7_RESUME") == "1"
+            trace = out.with_name(out.stem + "_trace")
+            if out.exists() != resume or (not resume and trace.exists()):
+                sys.exit("试测输出或轨迹已存在，不能覆盖")
+            return run_measurement(cfg, write, selftest, n_runs, profile_id, route, policy)
+    return run_measurement(cfg, write, selftest, n_runs, profile_id, route, policy)
+
+
+def run_measurement(cfg, write, selftest, n_runs, profile_id, route, policy):
     task = resolve_task(cfg, os.environ.get("N7_TASK", DEFAULT_TASK))
     if selftest:
         _write_card_selftest(task)
@@ -685,6 +742,46 @@ def main():
             sys.exit("拒跑：开跑前检查没过（标准命令见 docs/新增一条数据-playbook.md）：\n  " + "\n  ".join(miss)
                      + "\n确要复现旧口径时加 N7_ALLOW_DEFAULTS=1")
     client = llm.get_client(cfg.llm)
+    if route:
+        if (task.card.get("evaluation") or {}).get("visionRequired") and tools != "vision":
+            sys.exit("视觉题需要 vision")
+        if tools == "vision" and not vision.available():
+            sys.exit("视觉试测要求产线解释器安装 Pillow")
+        from n7_codex import tree_hash
+        task_hash = tree_hash(Path(task.dir), task=True)
+        client.expected_response = route.response
+        from pipeline import pilot_receipt
+        selector_config = {
+            "policy": policy,
+            "endpointSHA256": codex_profile.digest(cfg.llm.api_base.rstrip("/")),
+            "stream": os.getenv("ALE_LLM_STREAM", "1") != "0",
+            "requestTimeoutSeconds": int(os.getenv("ALE_LLM_TIMEOUT", "900")),
+            "streamLineDeadlineSeconds": llm.pilot_stream_seconds() if os.getenv("ALE_LLM_STREAM", "1") != "0" else 0,
+            "verifyReportedCompletionBudget": True,
+            "requireReportedUsage": pilot_receipt.enabled(),
+            "pythonTimeoutSeconds": int(os.environ["ALE_RUN_PYTHON_TIMEOUT"]),
+            "sandbox": agentsolve.sandbox_backend(),
+        }
+        if selector_config["stream"]:
+            frame_limit = llm.pilot_frame_limit()
+            if frame_limit:
+                selector_config["streamFrameLimit"] = frame_limit
+        if selector_config["requireReportedUsage"] and os.getenv("ALE_LLM_RETRIES") != "1":
+            sys.exit("逐次用量试测要求 ALE_LLM_RETRIES=1，防止自动重发")
+        if selector_config["requireReportedUsage"]:
+            field = os.getenv("ALE_PILOT_LIMIT_FIELD", "max_tokens")
+            if field not in ("max_tokens", "max_completion_tokens"):
+                sys.exit("ALE_PILOT_LIMIT_FIELD 只认 max_tokens 或 max_completion_tokens")
+            selector_config["strictLimitField"] = field
+            client.strict_limit_field = field
+        if selector_config["sandbox"] == "docker":
+            from pipeline import docker_sandbox
+            selector_config.update(imageId=docker_sandbox.probe()["imageId"], memory=os.getenv("ALE_RUN_DOCKER_MEMORY", "2g"),
+                                   cpus=os.getenv("ALE_RUN_DOCKER_CPUS", "2"), pids=os.getenv("ALE_RUN_DOCKER_PIDS", "256"),
+                                   platform=os.getenv("ALE_RUN_DOCKER_PLATFORM", ""), grace=os.getenv("ALE_RUN_DOCKER_GRACE", "60"))
+        else:
+            py, read, path, _ = agentsolve.runtime()
+            selector_config["runtimePathsSHA256"] = codex_profile.digest([os.path.realpath(py), read, path])
     cost = CostTracker()
 
     out = os.environ.get("N7_OUT")
@@ -708,6 +805,10 @@ def main():
             # 记登记名（别名归一），原始名字只在与登记名不同时记进 gatewayModel：
             # 卡上的 model 要跨框架版本可读，网关计费路由是内部细节
             "model": canonical_model(cfg.llm.model),
+            **({"profile": profile_id, "pilot": True, "taskSHA256": task_hash,
+                "expectedResponseModel": route.response, "responseModel": runs[0]["responseModel"] if n_ok else None,
+                "selectorConfig": selector_config}
+               if route else {}),
             **({"gatewayModel": cfg.llm.model}
                if canonical_model(cfg.llm.model) != cfg.llm.model else {}),
             # 换工具数字就不可比（§6.2）：单发盲解 vs 多步带文件工具是两种考法
@@ -743,11 +844,20 @@ def main():
     # 断点续跑（N7_RESUME=1）：N7_OUT 里已有同一口径的逐跑结果就接着跑，不重花钱。
     # 每跑完一个槽位都落盘一次（_partial=true），进程被杀也只丢正在跑的那一次。
     slots_done, prev_cost = 0, 0.0
+    previous_unpriced = []
     if os.environ.get("N7_RESUME") == "1" and out and os.path.isfile(out):
-        runs, errors, slots_done, prev_cost, faults = _load_resume(out, task.task_id, _entry())
+        runs, errors, slots_done, prev_cost, faults = _load_resume(out, task.task_id, _entry(), n_runs if route else None)
+        if route:
+            previous_unpriced = json.loads(Path(out).read_text()).get("_unpricedModels") or []
+            if selector_config["requireReportedUsage"]:
+                pilot_receipt.check_resume(trace_base, runs, slots_done, faults, errors)
         print("· 续跑：%s 里已有 %d 个槽位（有效 %d 跑、放弃 %d 个），从第 %d 个槽位接着补到 %d 个有效跑"
               % (out, slots_done, len(runs), slots_done - len(runs), slots_done + 1, n_runs),
               file=sys.stderr)
+    if route:
+        # Stop on the first new failed slot, not the first failure in the entire history.
+        fault_retry = 0
+        max_abandoned = slots_done - len(runs) + 1
     st = {"runs": runs, "errors": errors, "faults": faults, "slots_done": slots_done}
 
     def _report(partial):
@@ -768,7 +878,7 @@ def main():
             "_noise": noise_summary(runs, faults),
             "_traceDir": trace_base or "(未留轨迹，N7_NO_TRACE=1)",
             "_costRMB": round(prev_cost + cost.total(), 6),
-            "_unpricedModels": cost.unpriced_models(),
+            "_unpricedModels": sorted(set(previous_unpriced).union(cost.unpriced_models())),
         }
         return rep
 
@@ -783,10 +893,26 @@ def main():
 
     def _one(tag):
         td = os.path.join(trace_base, tag) if trace_base else None
+        # An interrupted call may have traces but no checkpoint. Keep those traces separate.
+        if route and os.path.lexists(td):
+            i, original = 1, td
+            while os.path.lexists(td):
+                td = "%s_restart%d" % (original, i)
+                i += 1
+        if route:
+            client.response_model = None  # attestation must come from this slot, not a prior success
         if mode == "agent":
             _, r = agentsolve.agent_solve(task, client, cost, max_steps, trace_dir=td, tools=tools)
         else:
             _, r = qc.n7_blind_solve(task, client, cost, trace_dir=td)
+        if route:
+            if client.response_model != route.response:
+                raise llm.GatewayMeasurementFault("试测没有可核验的实际模型响应")
+            if tree_hash(Path(task.dir), task=True) != task_hash:
+                raise RuntimeError("任务内容在试测中改变；该槽位隔离，不可续拼")
+            r["responseModel"] = client.response_model
+            if selector_config["requireReportedUsage"]:
+                r["usageSHA256"] = pilot_receipt.usage_digest(td, r)
         return r
 
     slept = [False]   # 控制跑间 gap：除第一次外，每次真实调用前留白
@@ -796,16 +922,27 @@ def main():
             time.sleep(gap)   # 跑间留白，躲限流严的模型（如 gpt-5.5）的突发 429
         slept[0] = True
 
+    # 首次试测在请求前就留断点；首槽中断也可恢复且保留半截轨迹。
+    if route and os.environ.get("N7_RESUME") != "1":
+        _flush(True)
     # 补跑不改 maxSteps/maxTokens，口径不变；每个槽位跑完都落盘（_partial=true 直到凑够）
     done = collect_runs(_one, n_runs, st, fault_retry, max_abandoned,
-                        flush=lambda: _flush(partial=len(runs) < n_runs), before_call=_sleep_between)
+                        flush=lambda: _flush(partial=len(runs) < n_runs), before_call=_sleep_between, policy=policy)
 
     report = _report(partial=not done)
+    decision = frontier.screen(runs, policy)
+    if decision:
+        report["_screen"] = decision
+        _flush(True, report)
+        print("筛退，不回填：", decision, file=sys.stderr)
+        return
     entry = report["entry"]
     n_ok, full_pass, mean_score = entry["nRuns"], entry["fullPassRate"], entry["meanScore"]
 
     # 门槛判定（§6.3）—— 只在给了 N7_TIER 时判
-    if tier in TIERS and full_pass is not None:
+    if route:
+        print("候选试测不参与定级或回填", file=sys.stderr)
+    elif tier in TIERS and full_pass is not None:
         hint, points_to = tier_hint(tier, full_pass, n_ok)
         report["_tierHint"] = {"tier": tier, "fullPassRate": full_pass,
                                "nRuns": n_ok, "指向": points_to}
@@ -819,7 +956,7 @@ def main():
     if tier == "便宜档" and m not in qc.CHEAP_MODELS:
         print("⚠️  %s 不在便宜档名单 %s 里：测量照记，但 qc 不拿它定级"
               % (entry.get("model"), sorted(qc.CHEAP_MODELS)), file=sys.stderr)
-    elif tier == "前沿档":
+    elif tier == "前沿档" and not route:
         notice = frontier_model_notice(entry.get("model"))
         if notice:
             print(notice, file=sys.stderr)
@@ -831,11 +968,13 @@ def main():
         print(json.dumps(report, ensure_ascii=False, indent=2))
 
     print("\nnRuns=%d(请求%d) fullPassRate=%s meanScore=%s 成本RMB=%s%s%s"
-          % (n_ok, n_runs, full_pass, mean_score, report["_costRMB"],
+          % (n_ok, n_runs, full_pass, mean_score, "未计价" if report["_unpricedModels"] else report["_costRMB"],
              "  ⚠️有%d次测量故障" % len(errors) if errors else "",
              "（放弃 %d 个槽位，已另开补齐）" % report["_abandonedSlots"]
              if report["_abandonedSlots"] and done else ""), file=sys.stderr)
-    if not done:
+    if not done and route and selector_config["requireReportedUsage"]:
+        print("试测中断，保留所有槽位。请先核对用量与故障记录，不自动补跑。", file=sys.stderr)
+    elif not done:
         print("⚠️  只凑到 %d/%d 个有效跑（放弃槽位达上限 %d），结果标 _partial；"
               "查清故障后用同一个 N7_OUT 加 N7_RESUME=1 续跑补齐" % (n_ok, n_runs, max_abandoned),
               file=sys.stderr)

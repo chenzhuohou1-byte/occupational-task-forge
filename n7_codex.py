@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from pipeline import codex_profile as profile, harness
+from pipeline import codex_profile as profile, frontier, harness
 from pipeline.tasks import load_task
 
 
@@ -87,14 +87,24 @@ print("ALE-SCI-V3-READY")
 """
 
 
-def candidate(work, slot, prompt, paths):
+def codex_bin():
+    path = os.environ.get("N7_CODEX_BIN")
+    if path:
+        binary = Path(path).expanduser()
+        if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError("N7_CODEX_BIN must be an absolute executable path")
+        return str(binary.resolve())
+    return shutil.which("codex") or "codex"
+
+
+def candidate(work, slot, prompt, paths, route):
     scratch = json.dumps(str(work / "_scratch"), ensure_ascii=False)
     fs = ('{":root"="deny",":minimal"="read",":slash_tmp"="deny",'
           '":workspace_roots"={"."="read","output"="write","_scratch"="write"},'
           + ",".join(json.dumps(str(path)) + '="read"' for path in paths) + '}')
-    cmd = ["codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
-           "--skip-git-repo-check", "--json", "-C", str(work), "--model", profile.MODEL,
-           "-c", 'model_reasoning_effort="high"', "-c", 'approval_policy="never"',
+    cmd = [codex_bin(), "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
+           "--skip-git-repo-check", "--json", "-C", str(work), "--model", route.model,
+           "-c", 'model_reasoning_effort=' + json.dumps(route.effort), "-c", 'approval_policy="never"',
            "-c", 'web_search="disabled"', "-c", "allow_login_shell=false",
            "-c", 'default_permissions="exam"', "-c", "permissions.exam.filesystem=" + fs,
            "-c", "permissions.exam.network.enabled=false", "-c", 'shell_environment_policy.inherit="none"',
@@ -134,22 +144,29 @@ def completed_thread(slot):
     return starts[0]
 
 
+class JudgeUnavailable(ValueError):
+    """The archive is readable, but the scorer did not produce a valid result."""
+
+
 def judge(task, slot):
     output_hash = tree_hash(slot / "output")
     thread = completed_thread(slot)
     # Some scorers execute the submitted program. Keep the original answer immutable on replay.
     with tempfile.TemporaryDirectory(prefix="ale_codex_judge_") as tmp:
         shutil.copytree(slot / "output", Path(tmp) / "output")
-        judged = harness.evaluate(task, tmp)
+        try:
+            judged = harness.evaluate(task, tmp)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise JudgeUnavailable(str(exc)) from exc
     raw = judged.raw
     if (judged.fault or type(raw.get("passed")) is not bool or
             type(raw.get("score")) not in (int, float) or not 0 <= raw["score"] <= 1):
-        raise ValueError(judged.fault or "invalid scorer response")
+        raise JudgeUnavailable(judged.fault or "invalid scorer response")
     return {"thread": thread, "outputSHA256": output_hash,
             "score": raw["score"], "passed": raw["passed"]}
 
 
-def run_slot(task, slot, prompt):
+def run_slot(task, slot, prompt, route):
     slot.mkdir()
     with tempfile.TemporaryDirectory(prefix="ale_codex_") as tmp:
         work = Path(tmp).resolve()
@@ -160,7 +177,7 @@ def run_slot(task, slot, prompt):
         tree_hash(work)
         (work / "_scratch").mkdir()
         (work / "software").mkdir(exist_ok=True)
-        candidate(work, slot, prompt, runtime(work))
+        candidate(work, slot, prompt, runtime(work), route)
         tree_hash(work / "output")
         archived = slot / "output.partial"
         shutil.copytree(work / "output", archived)
@@ -175,27 +192,51 @@ def exam_prompt(task):
                   + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False))
 
 
-def replay(task, folder):
+def campaign_identity(name):
+    route = frontier.ROUTES[name]
+    if not route.cli:
+        raise ValueError("not a Codex profile")
+    fields = dict(model=route.model, toolset=profile.TOOLSET, cliVersion=route.cli,
+                  budget={**profile.BUDGET, "reasoningEffort": route.effort})
+    if name == frontier.LEGACY_CODEX:
+        return dict(fields, profile=profile.PROFILE)
+    # CLI turn events do not attest to the backend. Never issue a v3 signature.
+    return dict(fields, profile=name, pilot=True, responseModel=None)
+
+
+def replay(task, folder, name=frontier.LEGACY_CODEX, *, defer_judge=()):
     header = json.loads((folder / "campaign.json").read_text())
     version = str(task.card["evaluation"]["scorerVersion"])
-    if (not profile.matches(header, task.task_id, version)
+    if (any(header.get(k) != v for k, v in campaign_identity(name).items())
+            or header.get("taskId") != task.task_id or header.get("scorerVersion") != version
+            or not isinstance(header.get("measuredAt"), str) or not header["measuredAt"]
+            or (name == frontier.LEGACY_CODEX and not profile.matches(header, task.task_id, version))
             or tree_hash(Path(task.dir), task=True) != header["taskSHA256"]):
         raise ValueError("task contents, scorer or candidate profile changed")
     if (folder / "prompt.txt").read_text() != exam_prompt(task):
         raise ValueError("exam prompt changed")
-    rows, faults = [], []
+    rows, faults, pending = [], [], []
     for slot in sorted(folder.glob("round-*")):
         if slot.is_symlink() or not slot.is_dir():
             raise ValueError("invalid round directory")
-        if not (slot / "result.json").exists():
-            if not (slot / "output").is_dir():
-                faults.append(slot.name)
-                continue
+        result = slot / "result.json"
+        if not result.exists() and not (slot / "output").is_dir():
+            faults.append(slot.name)
+            continue
+        try:
+            if slot.name in defer_judge:
+                raise JudgeUnavailable("judge retry deferred to the next invocation")
+            row = judge(task, slot)
+        except JudgeUnavailable:
+            faults.append(slot.name)
+            pending.append(slot.name)
+            continue
+        if result.exists():
+            if row != json.loads(result.read_text()):
+                raise ValueError("replayed result differs: %s" % slot.name)
+        else:
             # A judge outage can leave a completed answer. Regrade it before buying a replacement.
-            save(slot / "result.json", judge(task, slot))
-        row = judge(task, slot)
-        if row != json.loads((slot / "result.json").read_text()):
-            raise ValueError("replayed result differs: %s" % slot.name)
+            save(result, row)
         rows.append(row)
     n = len(rows)
     if type(header["requested"]) is not int or not 0 < header["requested"] or n > header["requested"]:
@@ -203,17 +244,27 @@ def replay(task, folder):
     entry = {k: v for k, v in header.items() if k != "requested"}
     entry.update(rounds=rows, nRuns=n, fullPassRate=round(sum(r["passed"] for r in rows)/n, 4) if n else None,
                  meanScore=round(sum(r["score"] for r in rows)/n, 4) if n else None)
-    if n and not profile.valid_entry(entry, task.task_id, version):
+    if n and not profile.valid_rounds(entry):
         raise ValueError("invalid or duplicate trial")
-    return {"task_id": task.task_id, "_partial": n != header["requested"], "_runsRequested": header["requested"],
-            "_faults": faults, "entry": entry}
+    policy = header.get("screenPolicy", "fixed")
+    if policy not in ("fixed", "reject4") or (policy == "reject4" and header["requested"] != 10):
+        raise ValueError("invalid campaign policy")
+    report = {"task_id": task.task_id, "_partial": n != header["requested"], "_runsRequested": header["requested"],
+              "_faults": faults, "entry": entry}
+    if pending:
+        report["_pendingJudge"] = pending
+    decision = frontier.screen(rows, policy) if not pending else None
+    if decision:
+        report["_screen"] = decision
+    return report
 
 
-def check_host():
+def check_host(version=profile.CLI_VERSION):
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise ValueError("this profile requires an Apple Silicon macOS host")
-    if subprocess.check_output(["codex", "--version"], text=True).strip() != profile.CLI_VERSION:
-        raise ValueError("requires " + profile.CLI_VERSION)
+    actual = subprocess.check_output([codex_bin(), "--version"], text=True, timeout=15).strip()
+    if actual != version:
+        raise ValueError("requires %s; found %s" % (version, actual))
 
 
 def check_setup(public_key):
@@ -236,6 +287,8 @@ def main():
     p.add_argument("task", type=Path, nargs="?")
     p.add_argument("campaign", type=Path, nargs="?")
     p.add_argument("--runs", type=int, default=10)
+    p.add_argument("--profile", choices=[k for k,r in frontier.ROUTES.items() if r.cli], default=frontier.LEGACY_CODEX)
+    p.add_argument("--policy", choices=["fixed", "reject4"], default="fixed")
     action = p.add_mutually_exclusive_group()
     action.add_argument("--check-setup", type=Path, metavar="PUBLIC_KEY",
                         help="check registered public key and local runtime without a model call")
@@ -243,6 +296,8 @@ def main():
     action.add_argument("--resume", action="store_true")
     p.add_argument("--sign-key", type=Path, help="sign the offline-replayed report using a registered operator SSH key")
     args = p.parse_args()
+    if args.profile != frontier.LEGACY_CODEX and (args.sign_key or args.check_setup):
+        p.error("pilot profiles cannot use v3 signing/registration")
     if args.check_setup:
         if args.task or args.campaign or args.sign_key:
             p.error("--check-setup takes only a public key")
@@ -263,33 +318,50 @@ def main():
 
 
 def campaign(task, folder, args):
+    route = frontier.ROUTES[args.profile]
+    if args.policy != 'fixed' and args.runs != 10:
+        raise ValueError("reject4 requires a ten-trial campaign")
     if not args.replay:
         if args.runs < 1 or task.card["evaluation"].get("visionRequired"):
             raise ValueError("requires macOS, a text task, and a positive number of trials")
-        check_host()
+        check_host(route.cli)
     if not (args.replay or args.resume):
-        header = dict(model=profile.MODEL, toolset=profile.TOOLSET, profile=profile.PROFILE,
-                      budget=profile.BUDGET, cliVersion=profile.CLI_VERSION, taskId=task.task_id,
+        header = dict(**campaign_identity(args.profile), taskId=task.task_id,
                       measuredAt=datetime.now(timezone.utc).isoformat(), requested=args.runs,
                       scorerVersion=str(task.card["evaluation"]["scorerVersion"]), taskSHA256=tree_hash(Path(task.dir), task=True))
+        if args.policy != "fixed":
+            header["screenPolicy"] = args.policy
         save(folder / "campaign.json", header)
         prompt = exam_prompt(task)
         (folder / "prompt.txt").write_text(prompt)
-    report = replay(task, folder)
+    report = replay(task, folder, args.profile)
     if not args.replay:
         prompt = (folder / "prompt.txt").read_text()
-        done = report["entry"]["nRuns"]
-        offset = max((int(p.name.split("-")[1]) for p in folder.glob("round-*")), default=0)
-        for i in range(report["_runsRequested"] - done):
-            slot = folder / ("round-%03d" % (offset + i + 1))
-            try:
-                run_slot(task, slot, prompt)
-            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                save(slot / "fault.json", {"reason": str(exc)})
-                break
-        report = replay(task, folder)
+        if (report["entry"].get("screenPolicy", "fixed") != args.policy
+                or (report["_runsRequested"] != args.runs
+                    and (args.profile != frontier.LEGACY_CODEX or args.policy != "fixed" or os.getenv("N7_PROFILE")))):
+            raise ValueError("resume must keep original Codex policy and trial budget")
+        if not report.get("_pendingJudge") and report["_partial"] and not report.get("_screen"):
+            save(folder / "report.json", report)
+            rows = report["entry"]["rounds"][:]
+            offset = max((int(p.name.split("-")[1]) for p in folder.glob("round-*")), default=0)
+            defer_judge = ()
+            for i in range(report["_runsRequested"] - len(rows)):
+                if frontier.screen(rows, args.policy):
+                    break
+                slot = folder / ("round-%03d" % (offset + i + 1))
+                try:
+                    rows.append(run_slot(task, slot, prompt, route))
+                except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    save(slot / "fault.json", {"reason": str(exc)})
+                    if isinstance(exc, JudgeUnavailable):
+                        defer_judge = (slot.name,)
+                    break
+            report = replay(task, folder, args.profile, defer_judge=defer_judge)
+    decision = report.get("_screen")
     if args.sign_key:
         if report["_partial"]:
+            save(folder / "report.json", report)
             raise ValueError("cannot sign an incomplete campaign")
         result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(args.sign_key), "-n", "ale-n7"],
                                 input=profile.signable(report["entry"]), capture_output=True, check=True)
@@ -301,7 +373,7 @@ def campaign(task, folder, args):
         report["entry"]["signature"] = json.loads((folder / "signature.json").read_text())
     save(folder / "report.json", report)
     print(folder / "report.json", report["entry"]["nRuns"], "/", report["_runsRequested"])
-    return int(report["_partial"])
+    return int(report["_partial"] and not decision)
 
 
 if __name__ == "__main__":

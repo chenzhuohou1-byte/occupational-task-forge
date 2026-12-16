@@ -508,7 +508,8 @@ def agent_solve(task, llm, cost=None, max_steps=20, trace_dir=None, tools="pytho
                 vision.prune(msgs)
             tries = 0
             while True:
-                res = llm.chat(msgs)
+                from . import pilot_receipt
+                res = pilot_receipt.record(llm, trace_dir, step + 1, tries + 1, qc._save_trace, msgs)
                 if cost:
                     cost.add("N7-agent", res)
                 bad = not res.text.strip() or res.finish_reason == "length"

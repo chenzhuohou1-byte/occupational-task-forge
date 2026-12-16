@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 
-from . import codex_profile, harness
+from . import codex_profile, frontier, harness
 
 # ---- §6.3 难度分级 / §7 用途 的两组常量（2026-10-14 口径变更） ----
 # §6.3.1 考生模型（2026-11-16）。两档管法不同：
@@ -745,6 +745,7 @@ def _frontier_run(md, cur_ver, prefer=None, task=None):
     """按现行前沿档 → 旧前沿档的顺序找测量，返回 (条目, 缺的原因, 版本 id)。
     现行前沿档有测量就用它；没有才退到旧的（老题保留旧前沿档的级别，§6.3.1）。
     同一档下先认登记名、再认显式登记的网关别名——两条路由实测是同一个后端模型。"""
+    md = [e for e in md if not frontier.not_for_grading(e)]
     trials = [e for e in md if task and codex_profile.valid_entry(e, task.task_id, cur_ver)]
     best = max(trials, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
@@ -775,6 +776,7 @@ def _cheap_pool(md, cur_ver, prefer=None):
     合并而不是挑一条：作者想要 L1 就挑满分的模型、想进测试集就挑 0 分的模型，名单一放开这就是现成的
     口子；合并后多测一个模型只会让满分率往各模型的平均靠。考法不同的不合并（旧考法偏硬、看图考法
     另算），只取排序最靠前的那一组，排序键与 _latest_agent_run 一致。"""
+    md = [e for e in md if not frontier.not_for_grading(e)]
     got, whys = [], []
     for m in CHEAP_MODELS:
         e, why = _latest_agent_run(md, m, cur_ver, prefer)
