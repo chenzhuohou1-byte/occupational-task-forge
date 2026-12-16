@@ -95,8 +95,12 @@ def main():
               "ALE_RUNS_DIR": os.path.join(ROOT, ".ci-runs"),
               "N7_TASK": "demo-procurement-tally-001"})[0],
         _run("难度分级/用途闸门自测", ["tests/test_gates.py"])[0],
+        _run("前沿选择器 / 筛退 / 身份校验", ["tests/test_frontier.py"])[0],
         _run("Codex 原件回放与定级", ["tests/test_codex_n7.py"])[0],
         _run("网关 token 参数兼容自测", ["tests/test_llm_gateway.py"])[0],
+        _run("网关试测流时限和用量上限", ["tests/test_stream_limits.py"])[0],
+        _run("试测逐次用量记录", ["tests/test_receipt.py"])[0],
+        _run("试测断点恢复与用量核查", ["tests/test_receipt_flow.py"])[0],
         _run("规模/软件提示自测", ["tests/test_realism.py"])[0],
         # 考生 run_python 的 docker 后端：纯函数部分处处跑；真容器部分本机有 docker 且考生镜像
         # 已构建才跑（CI 无 docker → 自动跳过），镜像不在本地绝不拉取。
