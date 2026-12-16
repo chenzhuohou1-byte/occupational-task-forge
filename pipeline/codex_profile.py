@@ -60,7 +60,7 @@ def digest(value):
 def budget(vision=False, runtime=None):
     """同一前沿档的考试条件：文本题原预算，看图题多一条 view_image；runtime 按任务卡选。"""
     base = VISION_BUDGET if vision else BUDGET
-    return {**base, "runtime": runtime or codex_runtime.DEFAULT}
+    return {**base, "runtime": codex_runtime.DEFAULT if runtime is None else runtime}
 
 
 def canonical(name):
@@ -121,7 +121,10 @@ def matches(entry, task_id, version, wanted=None, vision=None, runtime=None):
         return False
     if vision is not None and bool(vision) != has_vision(entry):
         return False
-    tag = runtime or (entry.get("budget") or {}).get("runtime") or codex_runtime.DEFAULT
+    declared_budget = entry.get("budget")
+    if not isinstance(declared_budget, dict):
+        return False
+    tag = runtime if runtime is not None else declared_budget.get("runtime", codex_runtime.DEFAULT)
     spec = codex_runtime.get(tag)
     if spec is None or not spec.get("codex"):
         return False
@@ -137,6 +140,10 @@ def valid_entry(entry, task_id, version, wanted=None, vision=None, runtime=None)
     if not matches(entry, task_id, version, wanted, vision, runtime):
         return False
     need_vision = has_vision(entry) if vision is None else bool(vision)
+    return valid_rounds(entry, need_vision)
+
+
+def valid_rounds(entry, need_vision=False):
     rows = entry.get("rounds")
     if not isinstance(rows, list) or not rows or type(entry.get("nRuns")) is not int or len(rows) != entry["nRuns"]:
         return False

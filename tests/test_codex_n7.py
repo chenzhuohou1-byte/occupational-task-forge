@@ -110,6 +110,12 @@ class CodexN7(unittest.TestCase):
             d = self.detail({**vision_trial,"signature":vision_sig}, vision=True)
             self.assertEqual((d["tier"],d["级别来源"]), ("L4","推定"))
             self.assertEqual(d["前沿档"]["前沿档版本"], profile.VISION_RULER)
+            gateway_vision = dict(old, toolset=qc.VISION_TOOLSET)
+            signed_pilot = {**vision_trial, "signature":vision_sig}
+            for pair in ((gateway_vision, signed_pilot), (signed_pilot, gateway_vision)):
+                kept = self.detail(*pair, vision=True)
+                self.assertEqual((kept["tier"], kept["级别来源"], kept["前沿档"]["前沿档版本"]),
+                                 ("L3", "实测", "frontier-v2"))
             self.task.card["evaluation"]["codexProfile"] = "other-runtime"
             self.assertEqual(self.detail(signed,old)["tier"], "L3")
             del self.task.card["evaluation"]["codexProfile"]
@@ -201,14 +207,21 @@ class CodexN7(unittest.TestCase):
                                                           "image_url":"data:image/png;base64,not-base64"}]}}))
         with self.assertRaisesRegex(ValueError, "malformed input_image"):
             runner.vision_calls([rollout])
-        # 只有 PNG 头、没有像素数据的截断片段不能算送达。
-        truncated = base64.b64encode(buf.getvalue()[:48]).decode()
-        rollout.write_text(json.dumps(
-            {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1",
-                                               "output":[{"type":"input_image",
-                                                          "image_url":"data:image/png;base64," + truncated}]}}))
+
+    def test_reject_header_only_and_empty_evidence(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (2, 3, 4)).save(buf, format="PNG")
+        fragment = base64.b64encode(buf.getvalue()[:48]).decode()
+        rollout = self.root / "fake.jsonl"
+        rollout.write_text(json.dumps({"type":"response_item", "payload":{
+            "type":"custom_tool_call_output", "call_id":"demo",
+            "output":[{"type":"input_image", "image_url":"data:image/png;base64," + fragment}]}}))
         with self.assertRaisesRegex(ValueError, "malformed input_image"):
             runner.vision_calls([rollout])
+        runner.save(self.slot / "view_image.json", {"images":0, "routes":{}, "delivered":[]})
+        with self.assertRaises(ValueError):
+            runner.vision_summary(self.slot)
 
     def test_vision_evidence_recomputed(self):
         # 汇总必须和逐图记录一致；空 delivered 却写 images=1 不能算有效证据。
@@ -261,6 +274,10 @@ class CodexN7(unittest.TestCase):
         self.assertFalse(codex_runtime.codex_ok("examinee-qgis"))
         self.task.card["evaluation"]["runtime"] = "macos-arm64-py3.12-ext-v3"
         self.assertIn("pydicom", runner.exam_prompt(self.task))
+        # The fixture's archived probe belongs to sci-v3, not the ext card.
+        with self.assertRaisesRegex(ValueError, "probe"):
+            runner.judge(self.task, self.slot)
+        self.task.card["evaluation"].pop("runtime")
 
         row = runner.judge(self.task, self.slot)
         seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
@@ -289,11 +306,48 @@ class CodexN7(unittest.TestCase):
         detail = qc.difficulty_tier(self.task)[1]
         self.assertIn("runtime examinee-qgis 不支持 Codex", detail["前沿档"]["缺"])
 
+    def test_runtime_probe_and_replay(self):
+        for tag, spec in codex_runtime.RUNTIMES.items():
+            if not spec["codex"]:
+                continue
+            with self.subTest(tag=tag):
+                slot_item = self.events[1]["item"]
+                marker = spec["probe"]["marker"]
+                slot_item["aggregated_output"] = "ready\n" + marker + "\n"
+                self.events_file.write_text("\n".join(map(json.dumps, self.events)))
+                self.assertEqual(runner.completed_thread(self.slot, tag), "thread-1")
+                self.task.card["evaluation"]["runtime"] = tag
+                runner.save(self.folder / "campaign.json", dict(self.header, budget=profile.budget(False, tag)))
+                (self.folder / "prompt.txt").write_text(runner.exam_prompt(self.task))
+                self.assertEqual(runner.replay(self.task, self.folder)["entry"]["nRuns"], 1)
+                for wrong in ("prefix" + marker, marker + "-suffix", None,
+                              "ALE-SCI-V3-READY" if tag != codex_runtime.DEFAULT else "ALE-EXT-V3-READY"):
+                    slot_item["aggregated_output"] = wrong
+                    self.events_file.write_text("\n".join(map(json.dumps, self.events)))
+                    with self.assertRaisesRegex(ValueError, "probe"):
+                        runner.completed_thread(self.slot, tag)
+                    with self.assertRaisesRegex(ValueError, "probe"):
+                        runner.judge(self.task, self.slot)
+
+    def test_runtime_invalid_not_default(self):
+        row = runner.judge(self.task, self.slot)
+        trial = dict(self.header, rounds=[row], nRuns=1, fullPassRate=0, meanScore=row["score"])
+        self.assertIsNotNone(self.detail(trial)["tier"])
+        for value in ("", None, False, 0, [], {}):
+            with self.subTest(value=value):
+                self.task.card["evaluation"]["runtime"] = value
+                with self.assertRaises(ValueError):
+                    runner.exam_prompt(self.task)
+                outcome = self.detail(trial)
+                self.assertIsNone(outcome["tier"])
+                self.assertIn("不支持 Codex", outcome["前沿档"]["缺"])
+
     def test_runtime_prompt_default_unchanged(self):
         # 默认 runtime 的题面必须逐字保持旧 campaign 的口径，否则 replay 会误报。
         prompt = runner.exam_prompt(self.task)
         self.assertIn("Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、"
                       "GeoPandas、pyproj、openpyxl", prompt)
+
 
     def test_runtime_markers(self):
         # 每个 runtime 的探针 marker 都要能通过；别的 marker 不能冒充。
@@ -306,12 +360,15 @@ class CodexN7(unittest.TestCase):
             events = copy.deepcopy(self.events)
             events[1]["item"]["aggregated_output"] = marker
             self.events_file.write_text("\n".join(map(json.dumps, events)))
-            self.assertEqual(runner.completed_thread(self.slot, marker), "thread-1")
+            self.assertEqual(runner.completed_thread(self.slot, tag), "thread-1")
+            events[1]["item"]["aggregated_output"] = marker + "-WRONG"
+            self.events_file.write_text("\n".join(map(json.dumps, events)))
             with self.assertRaisesRegex(ValueError, "missing successful"):
-                runner.completed_thread(self.slot, marker + "-WRONG")
-        self.events_file.write_text("\n".join(map(json.dumps, self.events)))
+                runner.completed_thread(self.slot, tag)
+        events[1]["item"]["aggregated_output"] = "ALE-SCI"
+        self.events_file.write_text("\n".join(map(json.dumps, events)))
         with self.assertRaisesRegex(ValueError, "missing successful"):
-            runner.completed_thread(self.slot, "ALE-SCI")
+            runner.completed_thread(self.slot)
 
     def test_replay_non_default_runtime(self):
         tag = "macos-arm64-py3.12-ext-v3"

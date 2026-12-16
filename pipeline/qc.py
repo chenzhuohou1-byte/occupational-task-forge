@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 
-from . import codex_profile, codex_runtime, harness
+from . import codex_profile, frontier, codex_runtime, harness
 
 # ---- §6.3 难度分级 / §7 用途 的两组常量（2026-10-14 口径变更） ----
 # §6.3.1 考生模型（2026-11-16）。两档管法不同：
@@ -754,6 +754,7 @@ def _frontier_run(md, cur_ver, task=None):
     runtime：任务卡 `evaluation.runtime` 决定 Codex 考机环境。未登记或 `codex:false`
     的 runtime 不参与 Codex 定级（仍允许后面的网关标尺继续找测量），绝不回落到 sci-v3。"""
     need_vision = bool(((task.card.get("evaluation") or {}).get("visionRequired"))) if task else False
+    md = [e for e in md if not frontier.not_for_grading(e)]
     runtime = codex_runtime.task_tag(task.card) if task else codex_runtime.DEFAULT
     reg = codex_runtime.get(runtime)
     codex_ok = bool(reg and reg.get("codex"))
@@ -769,16 +770,18 @@ def _frontier_run(md, cur_ver, task=None):
     best = max(trials or fallback, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
     compatible = declared is None or codex_profile.canonical(declared) == codex_profile.PROFILE
-    # 正式测量优先：先看 Codex 文本/非试测档，再看网关正式标尺；看图试测（pilot）
-    # 只能在没有正式测量时兜底，不能因为 measuredAt 更新就把正式 L3 顶成 L4 推定。
-    formal_trials = [e for e in trials if not codex_profile.has_vision(e)]
-    if compatible and codex_profile.QUALIFIED and formal_trials:
+    pilot = None
+    if compatible and codex_profile.QUALIFIED and trials:
         from n7_codex import tree_hash
         from pathlib import Path
-        for entry in sorted(formal_trials, key=lambda e: e["measuredAt"], reverse=True):
+        for entry in sorted(trials, key=lambda e: e["measuredAt"], reverse=True):
             if entry["nRuns"] >= FRONT_MIN_RUNS:
                 ruler = codex_profile.verified_ruler(entry)
                 if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
+                    if ruler == codex_profile.VISION_RULER:
+                        # 视觉试测仅能提供推定，先查是否已存在正式的同版测量。
+                        pilot = (entry, "", ruler)
+                        break
                     return entry, "", ruler
     whys = []
     if not codex_ok:
@@ -791,15 +794,8 @@ def _frontier_run(md, cur_ver, task=None):
             if e:
                 return e, "", r["id"]
             whys.append(why)
-    pilot_trials = [e for e in trials if codex_profile.has_vision(e)]
-    if compatible and codex_profile.QUALIFIED and pilot_trials:
-        from n7_codex import tree_hash
-        from pathlib import Path
-        for entry in sorted(pilot_trials, key=lambda e: e["measuredAt"], reverse=True):
-            if entry["nRuns"] >= FRONT_MIN_RUNS:
-                ruler = codex_profile.verified_ruler(entry)
-                if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
-                    return entry, "", ruler
+    if pilot is not None:
+        return pilot
     if best:
         # 没有通过签名/轮次门槛的 Codex 测量：仍参与定级，但版本标成未核验，由 _external_hedge 降推定。
         return best, "", "codex-unverified"
@@ -812,6 +808,7 @@ def _cheap_pool(md, cur_ver, prefer=None):
     合并而不是挑一条：作者想要 L1 就挑满分的模型、想进测试集就挑 0 分的模型，名单一放开这就是现成的
     口子；合并后多测一个模型只会让满分率往各模型的平均靠。考法不同的不合并（旧考法偏硬、看图考法
     另算），只取排序最靠前的那一组，排序键与 _latest_agent_run 一致。"""
+    md = [e for e in md if not frontier.not_for_grading(e)]
     got, whys = [], []
     for m in CHEAP_MODELS:
         e, why = _latest_agent_run(md, m, cur_ver, prefer)
