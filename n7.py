@@ -61,6 +61,11 @@ def main():
                    ALE_LLM_REASONING_EFFORT=route.effort, ALE_LLM_MAX_TOKENS='32000',
                    ALE_RUN_PYTHON_TIMEOUT='600', ALE_LLM_RETRIES='1', N7_FAULT_RETRY='0',
                    N7_MAX_ABANDONED='1', N7_MARKUP_RESAMPLE='3', ALE_LLM_ABORT_MARKUP='60')
+        # Only the gateway profiles selected here receive these pilot defaults.
+        env.setdefault('ALE_PILOT_REQUIRE_USAGE', '1')
+        env.setdefault('ALE_PILOT_STREAM_SECONDS', '900')
+        env.setdefault('ALE_PILOT_MAX_FRAMES', '33024')
+        env.setdefault('ALE_LLM_TIMEOUT', '120')
         try:
             steps = int(env.get('N7_MAX_STEPS', '0'))
         except ValueError:

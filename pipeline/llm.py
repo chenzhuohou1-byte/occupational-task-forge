@@ -66,6 +66,29 @@ class GatewayMeasurementFault(RuntimeError):
     """The configured route did not produce a verifiable complete response."""
 
 
+class PilotBudgetExceeded(GatewayMeasurementFault):
+    """A reported count exceeded the request cap. This response cannot be scored."""
+    def __init__(self, limit, used, prompt):
+        super().__init__("reported completion_tokens %d exceeded requested limit %d" % (used, limit))
+        self.limit = limit
+        self.used = used
+        self.prompt = prompt if type(prompt) is int and prompt >= 0 else None
+
+
+class PilotFrameLimit(GatewayMeasurementFault):
+    """Stop consuming a stream. Frames cannot be converted to a token count."""
+    def __init__(self, limit):
+        super().__init__("pilot stream exceeded %d data frames" % limit)
+        self.limit = limit
+
+
+def pilot_frame_limit():
+    limit = int(os.getenv("ALE_PILOT_MAX_FRAMES", "0"))
+    if limit < 0:
+        raise ValueError("ALE_PILOT_MAX_FRAMES must be nonnegative")
+    return limit
+
+
 def pilot_stream_seconds():
     """Optional limit on elapsed time at stream line boundaries, separate from socket idle time."""
     seconds = int(os.getenv("ALE_PILOT_STREAM_SECONDS", "0"))
@@ -84,8 +107,10 @@ def _validate_completion_usage(data, limit):
         raise GatewayMeasurementFault("invalid gateway usage")
     if "completion_tokens" in usage:
         used = usage["completion_tokens"]
-        if type(used) is not int or used < 0 or used > limit:
-            raise GatewayMeasurementFault("invalid completion_tokens or request budget exceeded")
+        if type(used) is not int or used < 0:
+            raise GatewayMeasurementFault("invalid completion_tokens")
+        if used > limit:
+            raise PilotBudgetExceeded(limit, used, usage.get("prompt_tokens"))
 
 
 class OpenAICompatClient(LLMClient):
@@ -126,6 +151,7 @@ class OpenAICompatClient(LLMClient):
         if self.expected_response:
             self.response_model = None
         stream_seconds = pilot_stream_seconds() if self.expected_response and stream else 0
+        frame_limit = pilot_frame_limit() if self.expected_response and stream else 0
         token_cap = max_tokens if self.expected_response and max_tokens > 0 else 0
         ctx = _ssl_context(getattr(self.cfg, "verify_ssl", True))
         # 网关偶发 connection reset / 超时，自动重试几次（指数退避）。
@@ -146,7 +172,8 @@ class OpenAICompatClient(LLMClient):
                 deadline = time.monotonic() + stream_seconds if stream_seconds else None
                 with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
                     headers = _keep_headers(r.headers)
-                    data = (_read_stream(r, self.expected_response, deadline=deadline, token_cap=token_cap)
+                    data = (_read_stream(r, self.expected_response, deadline=deadline,
+                                         token_cap=token_cap, frame_limit=frame_limit)
                             if stream else json.loads(r.read()))
                 # 网关偶发回 200 但 choices 为 null（错误信封，如上游超时）：旧调用当瞬时故障重试。
                 if not (isinstance(data, dict) and data.get("choices")):
@@ -227,7 +254,7 @@ def _keep_headers(h):
         return {}
 
 
-def _read_stream(resp, expected_response=None, *, deadline=None, token_cap=0):
+def _read_stream(resp, expected_response=None, *, deadline=None, token_cap=0, frame_limit=0):
     """把 SSE 流（data: {...} 行）拼回非流式响应的形状，下游解析不用改。
 
     另在 `_stream` 里留统计：各类 delta 键出现次数、reasoning_content / tool_calls 原文、
@@ -251,6 +278,9 @@ def _read_stream(resp, expected_response=None, *, deadline=None, token_cap=0):
         if d == "[DONE]":
             saw_done = True
             break
+        # Count data frames, including usage-only frames. [DONE] is a terminator.
+        if frame_limit and n >= frame_limit:
+            raise PilotFrameLimit(frame_limit)
         j = json.loads(d)
         _validate_completion_usage(j, token_cap)
         if j.get("error"):

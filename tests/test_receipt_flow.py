@@ -119,6 +119,31 @@ class TestReceiptFlow(unittest.TestCase):
         self.assertEqual(self.read()['entry']['nRuns'],0)
         self.judge.assert_not_called()
         self.assert_blocked()
+    def test_frame_guard_stops_without_retry_or_grading(self):
+        os.environ['ALE_PILOT_MAX_FRAMES'] = '1'
+        stream = reply()
+        extra = b'data: {"choices":[]}\n\n' + stream.getvalue()
+        stream.seek(0)
+        stream.write(extra)
+        stream.seek(0)
+        with self.assertRaises(SystemExit):
+            self.run_batch(stream)
+        self.assertEqual(self.transport.call_count, 1)
+        self.assertTrue(stream.closed)
+        self.judge.assert_not_called()
+        receipt = json.loads(next(self.trace.glob('run1/*usage.json')).read_text())
+        self.assertEqual(receipt, dict(status='request_failed', errorType='PilotFrameLimit',
+                                       frameLimit=1, acceptedFrames=1))
+        self.assertEqual(self.read()['entry']['nRuns'], 0)
+        self.assert_blocked()
+
+    def test_frame_limit_pinned_on_resume(self):
+        os.environ['ALE_PILOT_MAX_FRAMES'] = '1'
+        self.run_batch(reply(), reply())
+        self.assertEqual(self.read()['entry']['selectorConfig']['streamFrameLimit'], 1)
+        os.environ['ALE_PILOT_MAX_FRAMES'] = '2'
+        self.assert_blocked()
+
     def test_guard_change_rejected(self):
         self.run_batch(reply(),reply())
         os.environ['ALE_PILOT_REQUIRE_USAGE']='0'
@@ -137,6 +162,27 @@ class TestReceiptFlow(unittest.TestCase):
         self.run_batch(reply())
         self.assertEqual(self.transport.call_count,1)
         self.assertEqual(self.read()['entry']['nRuns'],2)
+    def test_exceeded_limit_preserves_only_observed_counts(self):
+        os.environ["ALE_PILOT_LIMIT_FIELD"] = "max_completion_tokens"
+        with self.assertRaises(SystemExit):
+            self.run_batch(reply(usage=32001), reply())
+        self.assertEqual(self.transport.call_count, 1)
+        marker = json.loads(next(self.trace.glob("run1/*_usage.json")).read_text())
+        self.assertEqual(marker, {
+            "status": "request_failed", "errorType": "PilotBudgetExceeded",
+            "observedPromptTokens": 111, "observedCompletionTokens": 32001,
+            "limitField": "max_completion_tokens", "limit": 32000})
+        self.assertEqual(self.read()["entry"]["nRuns"], 0)
+        self.assert_blocked()
+
+    def test_invalid_usage_is_not_a_measured_overrun(self):
+        with self.assertRaises(SystemExit):
+            self.run_batch(reply(usage=True), reply())
+        self.assertEqual(self.transport.call_count, 1)
+        marker = json.loads(next(self.trace.glob("run1/*_usage.json")).read_text())
+        self.assertEqual(marker, {"status": "request_failed", "errorType": "GatewayMeasurementFault"})
+        self.assert_blocked()
+
     def test_strict_400_is_one_attempt(self):
         from urllib.error import HTTPError
         detail={'error':{'param':'max_tokens','message':'Unsupported max_tokens. Use max_completion_tokens.'}}

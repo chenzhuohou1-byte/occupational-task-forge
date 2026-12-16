@@ -762,6 +762,10 @@ def run_measurement(cfg, write, selftest, n_runs, profile_id, route, policy):
             "pythonTimeoutSeconds": int(os.environ["ALE_RUN_PYTHON_TIMEOUT"]),
             "sandbox": agentsolve.sandbox_backend(),
         }
+        if selector_config["stream"]:
+            frame_limit = llm.pilot_frame_limit()
+            if frame_limit:
+                selector_config["streamFrameLimit"] = frame_limit
         if selector_config["requireReportedUsage"] and os.getenv("ALE_LLM_RETRIES") != "1":
             sys.exit("逐次用量试测要求 ALE_LLM_RETRIES=1，防止自动重发")
         if selector_config["requireReportedUsage"]:

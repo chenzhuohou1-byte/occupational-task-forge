@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import os
-from .llm import GatewayMeasurementFault
+from .llm import GatewayMeasurementFault, PilotBudgetExceeded, PilotFrameLimit
 
 
 def enabled():
@@ -30,7 +30,18 @@ def record(client, trace_dir, step, attempt, save, messages):
     try:
         result = client.chat(messages)
     except Exception as exc:
-        save(trace_dir, **{key: {"status": "request_failed", "errorType": type(exc).__name__}})
+        failure = {"status": "request_failed", "errorType": type(exc).__name__}
+        if isinstance(exc, PilotFrameLimit):
+            failure.update(frameLimit=exc.limit, acceptedFrames=exc.limit)
+        if isinstance(exc, PilotBudgetExceeded):
+            # An early stream frame can precede the model identity and final usage.
+            # Preserve numbers for reconciliation only. Never treat this as a receipt.
+            failure.update(limit=exc.limit, observedCompletionTokens=exc.used,
+                           observedPromptTokens=exc.prompt)
+            field = getattr(client, "strict_limit_field", None)
+            if field in ("max_tokens", "max_completion_tokens"):
+                failure["limitField"] = field
+        save(trace_dir, **{key: failure})
         raise
     raw = result.raw or {}
     if not isinstance(raw, dict) or not isinstance(raw.get("usage", {}), dict):

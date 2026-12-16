@@ -38,6 +38,20 @@ class Checks(unittest.TestCase):
     def test_negative_window_rejected_before_request(self):
         with patch.dict(os.environ, {'ALE_PILOT_STREAM_SECONDS':'-1'}):
             with self.assertRaises(ValueError): llm.pilot_stream_seconds()
+    def test_negative_frame_limit_before_request(self):
+        with patch.dict(os.environ, {'ALE_PILOT_MAX_FRAMES': '-1'}):
+            with self.assertRaises(ValueError):
+                llm.pilot_frame_limit()
+
+    def test_no_lookahead_after_overflow(self):
+        def body():
+            yield b': heartbeat'
+            yield b'data: ' + event()
+            yield b'data: {"choices":[]}'
+            self.fail("should have stopped at the first excess frame")
+        with self.assertRaises(llm.PilotFrameLimit):
+            llm._read_stream(body(), MODEL, frame_limit=1)
+
     def test_usage_in_a_midstream_chunk(self):
         def body():
             yield b'data: {"usage":{"completion_tokens":40000},"choices":[]}'
