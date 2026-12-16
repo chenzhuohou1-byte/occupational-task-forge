@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 
-from pipeline import codex_profile as profile, frontier, harness
+from pipeline import codex_profile as profile, frontier, codex_runtime, harness
 from pipeline.tasks import load_task
 
 
@@ -53,17 +53,19 @@ def tree_hash(path, task=False):
     return profile.digest(files)
 
 
-def runtime(work):
-    # Limit the extra read grant to the pinned standalone interpreter tree.
-    base = Path.home() / ".local/share/uv/python/cpython-3.12.14-macos-aarch64-none"
-    python = base / "bin/python3.12"
-    if subprocess.check_output([str(python), "-IS", "--version"], text=True).strip() != "Python 3.12.14":
-        raise ValueError("missing candidate CPython 3.12.14")
-    venv = Path.home() / "ale-runtime/py312"
+def runtime(work, spec):
+    """按 runtime 注册项准备考生解释器、venv 和探针，返回沙箱只读放行目录。"""
+    python = Path(spec["python"]).expanduser()
+    version = spec["version"]
+    if subprocess.check_output([str(python), "-IS", "--version"], text=True).strip() != "Python " + version:
+        raise ValueError("missing candidate CPython %s for runtime" % version)
+    venv = Path(spec["venv"]).expanduser()
     executable = venv / "bin/python"
     if executable.resolve() != python.resolve():
         raise ValueError("candidate venv does not use the pinned interpreter")
-    packages = venv / "lib/python3.12/site-packages"
+    packages = venv / ("lib/python%s/site-packages" % ".".join(version.split(".")[:2]))
+    if not packages.is_dir():
+        raise ValueError("candidate venv has no site-packages for Python %s" % version)
     with (work / "software/sitecustomize.py").open("x") as stream:
         stream.write("import site\nsite.addsitedir(" + repr(str(packages)) + ")\n")
     launcher = work / "software/python3"
@@ -73,23 +75,10 @@ def runtime(work):
     launcher.chmod(0o755)
     probe = work / "software/check-runtime"
     with probe.open("x") as stream:
-        stream.write("#!/bin/sh\nexec software/python3 -c " + shlex.quote(PROBE) + "\n")
+        stream.write("#!/bin/sh\nexec software/python3 -c "
+                     + shlex.quote(codex_runtime.probe_script(spec)) + "\n")
     probe.chmod(0o755)
-    return [base.resolve(), packages.resolve()]
-
-
-PROBE = """import sys
-from importlib.metadata import version
-expected = {"numpy":"2.5.4","scipy":"1.18.1","pandas":"3.0.6","pin":"4.1.0","rdkit":"2026.9.1",
-            "geopandas":"1.2.0","shapely":"2.2.0","pyproj":"3.8.0","pyogrio":"0.13.0","openpyxl":"3.1.5"}
-assert sys.version_info[:3] == (3,12,14)
-assert all(version(k) == v for k,v in expected.items())
-from rdkit import Chem
-import geopandas, pyogrio, pyproj, openpyxl, pinocchio, scipy.optimize, pandas
-assert Chem.MolFromSmiles('CC').GetNumAtoms() == 2
-assert pyproj.CRS.from_epsg(4326).is_geographic and pinocchio.SE3.Identity().isIdentity()
-print("ALE-SCI-V3-READY")
-"""
+    return [python.resolve().parent.parent, packages.resolve()]
 
 
 def codex_bin():
@@ -102,7 +91,8 @@ def codex_bin():
     return shutil.which("codex") or "codex"
 
 
-def candidate(work, slot, prompt, paths, route, vision=False):
+def candidate(work, slot, prompt, paths, route, vision=False, budget=None):
+    budget = budget or profile.budget(vision)
     scratch = json.dumps(str(work / "_scratch"), ensure_ascii=False)
     fs = ('{":root"="deny",":minimal"="read",":slash_tmp"="deny",'
           '":workspace_roots"={"."="read","output"="write","_scratch"="write"},'
@@ -128,14 +118,14 @@ def candidate(work, slot, prompt, paths, route, vision=False):
         proc = subprocess.Popen(cmd + ["-"], stdin=subprocess.PIPE, stdout=events, stderr=log,
                                 cwd=work, env=env, text=True, start_new_session=True)
         try:
-            proc.communicate(prompt, timeout=profile.budget(vision)["wallSeconds"])
+            proc.communicate(prompt, timeout=budget["wallSeconds"])
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
         if proc.returncode:
             raise ValueError("Codex exit %d (see cli.log)" % proc.returncode)
-    thread = completed_thread(slot)
+    thread = completed_thread(slot, budget["runtime"])
     if vision:
         collect_vision(slot, thread, before)
     return thread
@@ -306,13 +296,18 @@ def vision_summary(slot):
             "evidenceSHA256": hashlib.sha256(raw).hexdigest()}
 
 
-def completed_thread(slot):
+def completed_thread(slot, tag=codex_runtime.DEFAULT):
+    spec = codex_runtime.require(tag)
+    if not spec.get("codex"):
+        raise ValueError("runtime does not support Codex")
+    marker = spec["probe"]["marker"]
     events = [json.loads(line) for line in (slot / "events.jsonl").read_text().splitlines() if line.strip()]
     other_tools = {"mcp_tool_call", "collab_tool_call", "web_search", "image_generation"}
     if any(e.get("item", {}).get("type") in other_tools for e in events):
         raise ValueError("tool outside the candidate profile")
     if not any(item.get("type") == "command_execution" and item.get("exit_code") == 0
-               and "ALE-SCI-V3-READY" in item.get("aggregated_output", "")
+               and isinstance(item.get("aggregated_output"), str)
+               and any(line.strip() == marker for line in item["aggregated_output"].splitlines())
                for e in events for item in [e.get("item", {})]):
         raise ValueError("missing successful in-sandbox Python probe")
     starts = [e["thread_id"] for e in events if e.get("type") == "thread.started"]
@@ -328,7 +323,7 @@ class JudgeUnavailable(ValueError):
 
 def judge(task, slot):
     output_hash = tree_hash(slot / "output")
-    thread = completed_thread(slot)
+    thread = completed_thread(slot, codex_runtime.task_tag(task.card))
     # Some scorers execute the submitted program. Keep the original answer immutable on replay.
     with tempfile.TemporaryDirectory(prefix="ale_codex_judge_") as tmp:
         shutil.copytree(slot / "output", Path(tmp) / "output")
@@ -344,13 +339,16 @@ def judge(task, slot):
             "score": raw["score"], "passed": raw["passed"]}
 
 
-def exam_prompt(task, vision=None):
+def exam_prompt(task, vision=None, spec=None):
     if vision is None:
         vision = bool(task.card["evaluation"].get("visionRequired"))
+    tag = codex_runtime.task_tag(task.card)
+    spec = spec or codex_runtime.require(tag)
+    if not spec.get("codex"):
+        raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
     head = ("独立完成任务，读取 input/，把成果写入 output/，临时文件写入 _scratch/。"
             "开始前执行 software/check-runtime 验证环境；如果失败，报告错误并结束本轮。"
-            "使用 software/python3（Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、"
-            "GeoPandas、pyproj、openpyxl）。\n")
+            "使用 software/python3（" + spec["prompt"] + "）。\n")
     if not vision:
         return head + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
     # 看图题：同一个前沿档，预算多一个内置 view_image。它只有 path，没有 crop，也不缩长边；
@@ -365,6 +363,9 @@ def exam_prompt(task, vision=None):
 def run_slot(task, slot, prompt, route, vision=None):
     if vision is None:
         vision = bool(task.card["evaluation"].get("visionRequired"))
+    tag = codex_runtime.task_tag(task.card)
+    spec = spec or codex_runtime.require(tag)
+    budget = budget or profile.budget(vision, tag)
     slot.mkdir()
     with tempfile.TemporaryDirectory(prefix="ale_codex_") as tmp:
         work = Path(tmp).resolve()
@@ -375,7 +376,7 @@ def run_slot(task, slot, prompt, route, vision=None):
         tree_hash(work)
         (work / "_scratch").mkdir()
         (work / "software").mkdir(exist_ok=True)
-        candidate(work, slot, prompt, runtime(work), route, vision)
+        candidate(work, slot, prompt, runtime(work, spec), route, vision, budget)
         tree_hash(work / "output")
         archived = slot / "output.partial"
         shutil.copytree(work / "output", archived)
@@ -384,18 +385,18 @@ def run_slot(task, slot, prompt, route, vision=None):
     save(slot / "result.json", row)
     if route == frontier.ROUTES[frontier.LEGACY_CODEX]:
         save(slot / "profile.json", {"profile": profile.PROFILE, "toolset": profile.TOOLSET,
-                                     "budget": profile.budget(vision), "vision": vision})
+                                     "budget": budget, "runtime": tag, "vision": vision})
     return row
 
 
-def campaign_identity(name, vision=False):
+def campaign_identity(name, vision=False, tag=codex_runtime.DEFAULT):
     route = frontier.ROUTES[name]
     if not route.cli:
         raise ValueError("not a Codex profile")
     if vision and name != frontier.LEGACY_CODEX:
         raise ValueError("vision pilot only available on codex-gpt62-sol")
     fields = dict(model=route.model, toolset=profile.TOOLSET, cliVersion=route.cli,
-                  budget={**profile.budget(vision), "reasoningEffort": route.effort})
+                  budget={**profile.budget(vision, tag), "reasoningEffort": route.effort})
     if name == frontier.LEGACY_CODEX:
         return dict(fields, profile=profile.PROFILE)
     # CLI turn events do not attest to the backend. Never issue a v3 signature.
@@ -405,17 +406,19 @@ def campaign_identity(name, vision=False):
 def replay(task, folder, name=frontier.LEGACY_CODEX, *, defer_judge=()):
     header = json.loads((folder / "campaign.json").read_text())
     version = str(task.card["evaluation"]["scorerVersion"])
+    tag = codex_runtime.task_tag(task.card)
+    spec = codex_runtime.require(tag)
     vision = profile.has_vision(header)
-    expected = campaign_identity(name, vision)
+    expected = campaign_identity(name, vision, tag)
     if profile.is_legacy(header) and name == frontier.LEGACY_CODEX:
         expected.update(profile=profile.LEGACY_VISION_PROFILE, toolset=profile.LEGACY_VISION_TOOLSET)
     if (any(header.get(k) != v for k, v in expected.items())
             or header.get("taskId") != task.task_id or header.get("scorerVersion") != version
             or not isinstance(header.get("measuredAt"), str) or not header["measuredAt"]
-            or (name == frontier.LEGACY_CODEX and not profile.matches(header, task.task_id, version))
+            or (name == frontier.LEGACY_CODEX and not profile.matches(header, task.task_id, version, runtime=tag))
             or tree_hash(Path(task.dir), task=True) != header["taskSHA256"]):
-        raise ValueError("task contents, scorer or candidate profile changed")
-    if (folder / "prompt.txt").read_text() != exam_prompt(task, vision):
+        raise ValueError("task contents, scorer, runtime or candidate profile changed")
+    if (folder / "prompt.txt").read_text() != exam_prompt(task, vision, spec):
         raise ValueError("exam prompt changed")
     rows, faults, pending = [], [], []
     for slot in sorted(folder.glob("round-*")):
@@ -471,27 +474,40 @@ def replay(task, folder, name=frontier.LEGACY_CODEX, *, defer_judge=()):
     return report
 
 
-def check_host(version=profile.CLI_VERSION):
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        raise ValueError("this profile requires an Apple Silicon macOS host")
+def check_host(spec=None, version=profile.CLI_VERSION):
+    spec = spec or codex_runtime.get(codex_runtime.DEFAULT)
+    host = codex_runtime.host_tag()
+    if spec.get("platform") != host:
+        raise ValueError("runtime requires %s, this host is %s"
+                         % (spec.get("platform"), host))
     actual = subprocess.check_output([codex_bin(), "--version"], text=True, timeout=15).strip()
     if actual != version:
         raise ValueError("requires %s; found %s" % (version, actual))
 
 
-def check_setup(public_key):
+def check_runtime(tag):
+    """验证一个已登记的 Codex runtime，不调用模型。"""
+    spec = codex_runtime.require(tag)
+    if not spec.get("codex"):
+        raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
+    check_host(spec)
+    with tempfile.TemporaryDirectory(prefix="ale_codex_runtime_") as tmp:
+        work = Path(tmp)
+        (work / "software").mkdir()
+        (work / "_scratch").mkdir()
+        runtime(work, spec)
+        subprocess.run(["software/check-runtime"], cwd=work, check=True)
+    print("Runtime %s verified." % tag)
+
+
+def check_setup(public_key, runtime_tag=None):
+    tag = runtime_tag or codex_runtime.DEFAULT
     keys = profile.QUALIFIED[profile.PROFILE]["publicKeys"]
     supplied = public_key.read_text().split()
     if len(supplied) < 2 or not any(supplied[:2] == key.split()[:2] for key in keys.values()):
         raise ValueError("public key is not registered for " + profile.PROFILE)
-    check_host()
-    with tempfile.TemporaryDirectory(prefix="ale_codex_setup_") as tmp:
-        work = Path(tmp)
-        (work / "software").mkdir()
-        (work / "_scratch").mkdir()
-        runtime(work)
-        subprocess.run(["software/check-runtime"], cwd=work, check=True)
-    print("Registered key, CLI and local science runtime verified.")
+    check_runtime(tag)
+    print("Registered key and CLI verified for runtime %s." % tag)
 
 
 def probe_vision(public_key):
@@ -513,7 +529,8 @@ def probe_vision(public_key):
         image.save(work / "input/probe.png")
         with tempfile.TemporaryDirectory(prefix="ale_codex_vision_slot_") as slot_dir:
             slot = Path(slot_dir)
-            grants = runtime(work)
+            spec = codex_runtime.get(codex_runtime.DEFAULT)
+            grants = runtime(work, spec)
             prompt = ("用内置 view_image 读 input/probe.png，把看到的数字写入 output/answer.txt（只写数字）。"
                       "开始前执行 software/check-runtime。")
             candidate(work, slot, prompt, grants, frontier.ROUTES[frontier.LEGACY_CODEX], vision=True)
@@ -538,6 +555,8 @@ def main():
     action = p.add_mutually_exclusive_group()
     action.add_argument("--check-setup", type=Path, metavar="PUBLIC_KEY",
                         help="check registered public key and local runtime without a model call")
+    action.add_argument("--check-runtime", metavar="TAG",
+                        help="verify a registered Codex runtime without a model call")
     action.add_argument("--probe-vision", type=Path, metavar="PUBLIC_KEY",
                         help="run one view_image round-trip to qualify the vision budget")
     action.add_argument("--replay", action="store_true")
@@ -550,6 +569,11 @@ def main():
         if args.task or args.campaign or args.sign_key:
             p.error("--check-setup takes only a public key")
         check_setup(args.check_setup)
+        return 0
+    if args.check_runtime:
+        if args.task or args.campaign or args.sign_key:
+            p.error("--check-runtime takes only a runtime tag")
+        check_runtime(args.check_runtime)
         return 0
     if args.probe_vision:
         if args.task or args.campaign or args.sign_key:
@@ -571,6 +595,10 @@ def main():
 
 
 def campaign(task, folder, args):
+    tag = codex_runtime.task_tag(task.card)
+    spec = codex_runtime.require(tag)
+    if not spec.get("codex"):
+        raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
     route = frontier.ROUTES[args.profile]
     if args.policy != 'fixed' and args.runs != 10:
         raise ValueError("reject4 requires a ten-trial campaign")
@@ -584,15 +612,15 @@ def campaign(task, folder, args):
             raise ValueError("vision tasks require explicit --vision-pilot; omit it on text tasks")
         if vision and args.profile != frontier.LEGACY_CODEX:
             raise ValueError("vision pilot only available on codex-gpt62-sol")
-        check_host(route.cli)
+        check_host(spec, route.cli)
     if not (args.replay or args.resume):
-        header = dict(**campaign_identity(args.profile, vision), taskId=task.task_id,
+        header = dict(**campaign_identity(args.profile, vision, tag), taskId=task.task_id,
                       measuredAt=datetime.now(timezone.utc).isoformat(), requested=args.runs,
                       scorerVersion=str(task.card["evaluation"]["scorerVersion"]), taskSHA256=tree_hash(Path(task.dir), task=True))
         if args.policy != "fixed":
             header["screenPolicy"] = args.policy
         save(folder / "campaign.json", header)
-        prompt = exam_prompt(task, vision)
+        prompt = exam_prompt(task, vision, spec)
         (folder / "prompt.txt").write_text(prompt)
     header = json.loads((folder / "campaign.json").read_text())
     if not args.replay or args.sign_key:

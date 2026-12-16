@@ -1,0 +1,307 @@
+{
+  "schema": 1,
+  "default": "macos-arm64-py3.12-sci-v3",
+  "runtimes": {
+    "macos-arm64-py3.12-sci-v3": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12",
+      "version": "3.12.14",
+      "venv": "~/ale-runtime/py312",
+      "lock": "runtime/examinee/requirements.txt",
+      "probe": {
+        "packages": {
+          "numpy": "2.5.4",
+          "scipy": "1.18.1",
+          "pandas": "3.0.6",
+          "pin": "4.1.0",
+          "rdkit": "2026.9.1",
+          "geopandas": "1.2.0",
+          "shapely": "2.2.0",
+          "pyproj": "3.8.0",
+          "pyogrio": "0.13.0",
+          "openpyxl": "3.1.5"
+        },
+        "prelude": [
+          "from rdkit import Chem"
+        ],
+        "imports": [
+          "geopandas",
+          "pyogrio",
+          "pyproj",
+          "openpyxl",
+          "pinocchio",
+          "scipy.optimize",
+          "pandas"
+        ],
+        "asserts": [
+          "Chem.MolFromSmiles('CC').GetNumAtoms() == 2",
+          "pyproj.CRS.from_epsg(4326).is_geographic and pinocchio.SE3.Identity().isIdentity()"
+        ],
+        "marker": "ALE-SCI-V3-READY"
+      },
+      "prompt": "Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、GeoPandas、pyproj、openpyxl",
+      "codex": true
+    },
+    "macos-arm64-py3.12-bio-v2": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12",
+      "version": "3.12.14",
+      "venv": "~/ale-runtime/py312-bio",
+      "lock": "runtime/examinee-bio/requirements-bio-macos.txt",
+      "probe": {
+        "packages": {
+          "biopython": "1.88",
+          "pysam": "0.24.1",
+          "scanpy": "1.12.5",
+          "anndata": "0.13.4",
+          "scikit-image": "0.26.0",
+          "tifffile": "2026.10.15",
+          "h5py": "3.16.0",
+          "scikit-learn": "1.9.1",
+          "numpy": "2.5.4",
+          "scipy": "1.18.1",
+          "pandas": "3.0.6",
+          "Pillow": "13.0.0"
+        },
+        "prelude": [
+          "from Bio.Seq import Seq",
+          "import numpy as np",
+          "import anndata",
+          "import tifffile"
+        ],
+        "imports": [
+          "Bio",
+          "pysam",
+          "scanpy",
+          "anndata",
+          "skimage",
+          "tifffile",
+          "h5py",
+          "sklearn",
+          "numpy",
+          "scipy",
+          "pandas",
+          "PIL"
+        ],
+        "asserts": [
+          "Seq('ACGT').complement() == 'TGCA'",
+          "anndata.AnnData(np.zeros((2, 3))).shape == (2, 3)",
+          "tifffile.imwrite('_scratch/probe.tif', np.zeros((2, 2), dtype=np.uint8)) or tifffile.imread('_scratch/probe.tif').shape == (2, 2)"
+        ],
+        "marker": "ALE-BIO-V2-READY"
+      },
+      "prompt": "Python 3.12，含 sci-v3 全部包，另含 biopython、pysam、scanpy、anndata、scikit-image、tifffile、h5py、scikit-learn",
+      "codex": true
+    },
+    "macos-arm64-py3.12-ext-v3": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12",
+      "version": "3.12.14",
+      "venv": "~/ale-runtime/py312-ext",
+      "lock": "runtime/examinee-ext/requirements-ext-macos.txt",
+      "probe": {
+        "packages": {
+          "pydicom": "3.0.2",
+          "SimpleITK": "2.5.7",
+          "rasterio": "1.5.2",
+          "numpy": "2.5.4",
+          "scipy": "1.18.1",
+          "pandas": "3.0.6",
+          "Pillow": "13.0.0"
+        },
+        "prelude": [
+          "from pydicom.dataset import Dataset",
+          "import SimpleITK as sitk",
+          "ds = Dataset(); ds.PatientID = 'P1'"
+        ],
+        "imports": [
+          "pydicom",
+          "SimpleITK",
+          "rasterio",
+          "numpy",
+          "scipy",
+          "pandas",
+          "PIL"
+        ],
+        "asserts": [
+          "ds.PatientID == 'P1'",
+          "sitk.Image(2, 2, sitk.sitkUInt8).GetSize() == (2, 2)",
+          "bool(rasterio.__gdal_version__)"
+        ],
+        "marker": "ALE-EXT-V3-READY"
+      },
+      "prompt": "Python 3.12，含 sci-v3 全部包，另含 pydicom、SimpleITK、rasterio",
+      "codex": true
+    },
+    "macos-arm64-py3.11-neuro-v1": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.11.18-macos-aarch64-none/bin/python3.11",
+      "version": "3.11.18",
+      "venv": "~/ale-runtime/py311-neuro",
+      "lock": "runtime/bench-neuro/requirements-neuro-macos.txt",
+      "probe": {
+        "packages": {
+          "mne": "1.13.2",
+          "wfdb": "4.3.1",
+          "nibabel": "5.5.0",
+          "nilearn": "0.14.1",
+          "numpy": "2.4.6",
+          "scipy": "1.17.1",
+          "pandas": "3.1.1",
+          "scikit-learn": "1.9.1",
+          "Pillow": "13.0.0"
+        },
+        "prelude": [
+          "import numpy as np",
+          "import mne",
+          "import nibabel"
+        ],
+        "imports": [
+          "mne",
+          "wfdb",
+          "nibabel",
+          "nilearn",
+          "numpy",
+          "scipy",
+          "pandas",
+          "sklearn",
+          "PIL"
+        ],
+        "asserts": [
+          "len(mne.create_info(['EEG 001'], 100, 'eeg')['ch_names']) == 1",
+          "mne.io.RawArray(np.zeros((1, 100)), mne.create_info(['EEG 001'], 100, 'eeg')).n_times == 100",
+          "bool(wfdb.__version__)",
+          "nibabel.nifti1.Nifti1Image(np.zeros((2, 2, 2)), np.eye(4)).shape == (2, 2, 2)"
+        ],
+        "marker": "ALE-NEURO-V1-READY"
+      },
+      "prompt": "Python 3.11，含 mne、wfdb、nibabel、nilearn、scikit-learn、NumPy、SciPy、pandas",
+      "codex": true
+    },
+    "macos-arm64-py3.11-medical-v1": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.11.18-macos-aarch64-none/bin/python3.11",
+      "version": "3.11.18",
+      "venv": "~/ale-runtime/py311-medical",
+      "lock": "runtime/bench-medical/requirements-medical-macos.txt",
+      "probe": {
+        "packages": {
+          "numpy": "1.26.4",
+          "pandas": "2.2.2",
+          "scipy": "1.13.1",
+          "scikit-learn": "1.5.1",
+          "openpyxl": "3.1.5",
+          "seaborn": "0.13.2",
+          "pyarrow": "17.0.0",
+          "pillow": "12.3.0"
+        },
+        "prelude": [
+          "import numpy as np",
+          "import pandas as pd",
+          "import seaborn",
+          "import pyarrow"
+        ],
+        "imports": [
+          "numpy",
+          "pandas",
+          "scipy",
+          "sklearn",
+          "openpyxl",
+          "seaborn",
+          "pyarrow",
+          "PIL"
+        ],
+        "asserts": [
+          "pd.DataFrame({'a': [1, 2]}).sum().iloc[0] == 3",
+          "len(pyarrow.array([1, 2])) == 2",
+          "bool(seaborn.__version__)"
+        ],
+        "marker": "ALE-MEDICAL-V1-READY"
+      },
+      "prompt": "Python 3.11，含 NumPy、SciPy、pandas、scikit-learn、openpyxl、seaborn、pyarrow（医学统计/表格；EEG/ECG 信号请用 neuro runtime）",
+      "codex": true
+    },
+    "macos-arm64-py3.12-office-v1": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12",
+      "version": "3.12.14",
+      "venv": "~/ale-runtime/py312-office",
+      "lock": "runtime/examinee-office-r/requirements-office-macos.txt",
+      "probe": {
+        "packages": {
+          "python-docx": "1.2.0",
+          "openpyxl": "3.1.5",
+          "lxml": "6.1.3",
+          "numpy": "2.5.4",
+          "pandas": "3.0.6",
+          "Pillow": "13.0.0"
+        },
+        "prelude": [
+          "from docx import Document",
+          "import openpyxl",
+          "doc = Document(); doc.add_paragraph('probe'); doc.save('_scratch/probe.docx')",
+          "wb = openpyxl.Workbook(); wb.active['A1'] = 'probe'; wb.save('_scratch/probe.xlsx')"
+        ],
+        "imports": [
+          "docx",
+          "openpyxl",
+          "lxml",
+          "numpy",
+          "pandas",
+          "PIL"
+        ],
+        "asserts": [
+          "Document('_scratch/probe.docx').paragraphs[0].text == 'probe'",
+          "openpyxl.load_workbook('_scratch/probe.xlsx').active['A1'].value == 'probe'"
+        ],
+        "marker": "ALE-OFFICE-V1-READY"
+      },
+      "prompt": "Python 3.12，含 sci-v3 全部包，另含 python-docx（DOCX）与 openpyxl（XLSX）",
+      "codex": true
+    },
+    "macos-arm64-py3.12-power-v4": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12",
+      "version": "3.12.14",
+      "venv": "~/ale-runtime/py312-power",
+      "lock": "runtime/examinee-power/requirements-power-macos.txt",
+      "probe": {
+        "packages": {
+          "OpenDSSDirect.py": "0.9.4",
+          "dss-python": "0.15.7",
+          "dss-python-backend": "0.14.5",
+          "numpy": "2.5.4",
+          "scipy": "1.18.1",
+          "pandas": "3.0.6",
+          "Pillow": "13.0.0"
+        },
+        "prelude": [
+          "import opendssdirect as dssdirect",
+          "import dss",
+          "dssdirect.Basic.Start(0)",
+          "dssdirect.Text.Command('New Circuit.probe basekv=12.47 pu=1.0 phases=3')"
+        ],
+        "imports": [
+          "opendssdirect",
+          "dss",
+          "numpy",
+          "scipy",
+          "pandas",
+          "PIL"
+        ],
+        "asserts": [
+          "dssdirect.Circuit.Name() == 'probe'",
+          "bool(dss.__version__)"
+        ],
+        "marker": "ALE-POWER-V4-READY"
+      },
+      "prompt": "Python 3.12，含 sci-v3 全部包，另含 OpenDSSDirect.py 与 dss-python（OpenDSS）",
+      "codex": true
+    },
+    "examinee-qgis": {
+      "platform": "linux-amd64",
+      "codex": false,
+      "reason": "QGIS/qgis_process 只在 Docker 镜像；Codex macOS 考机不可用"
+    }
+  }
+}

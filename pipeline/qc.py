@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 
-from . import codex_profile, frontier, harness
+from . import codex_profile, frontier, codex_runtime, harness
 
 # ---- §6.3 难度分级 / §7 用途 的两组常量（2026-10-14 口径变更） ----
 # §6.3.1 考生模型（2026-11-16）。两档管法不同：
@@ -749,15 +749,24 @@ def _frontier_run(md, cur_ver, task=None):
     看图题（`visionRequired=true`）仍走同一个 Codex 前沿档，只是要求每条测量带逐轮的
     `vision` 送达证据（图像张数/路由/证据文件哈希）。只有文本预算的 Codex 测量不作数，
     回落到它时按 §6.3 降推定并提示重测；看图预算本身也还没转正，验签只返回
-    `codex-frontier-vision-pilot`，由 `_external_hedge` 降推定。"""
+    `codex-frontier-vision-pilot`，由 `_external_hedge` 降推定。
+
+    runtime：任务卡 `evaluation.runtime` 决定 Codex 考机环境。未登记或 `codex:false`
+    的 runtime 不参与 Codex 定级（仍允许后面的网关标尺继续找测量），绝不回落到 sci-v3。"""
     need_vision = bool(((task.card.get("evaluation") or {}).get("visionRequired"))) if task else False
     md = [e for e in md if not frontier.not_for_grading(e)]
-    trials = [e for e in md if task and not codex_profile.is_legacy(e)
-              and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE, vision=need_vision)]
-    # 看图题只有文本预算的 Codex 测量时不能直接判「未测」：按 §6.3 仍给级、降推定并提示重测。
-    fallback = [] if not need_vision else [
+    runtime = codex_runtime.task_tag(task.card) if task else codex_runtime.DEFAULT
+    reg = codex_runtime.get(runtime)
+    codex_ok = bool(reg and reg.get("codex"))
+    trials = [] if not codex_ok else [
         e for e in md if task and not codex_profile.is_legacy(e)
-        and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE, vision=False)]
+        and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE,
+                                      vision=need_vision, runtime=runtime)]
+    # 看图题只有文本预算的 Codex 测量时不能直接判「未测」：按 §6.3 仍给级、降推定并提示重测。
+    fallback = [] if (not need_vision or not codex_ok) else [
+        e for e in md if task and not codex_profile.is_legacy(e)
+        and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE,
+                                      vision=False, runtime=runtime)]
     best = max(trials or fallback, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
     compatible = declared is None or codex_profile.canonical(declared) == codex_profile.PROFILE
@@ -775,6 +784,9 @@ def _frontier_run(md, cur_ver, task=None):
                         break
                     return entry, "", ruler
     whys = []
+    if not codex_ok:
+        whys.append("runtime %s 不支持 Codex：%s"
+                    % (runtime, (reg or {}).get("reason", "未登记")))
     prefer = VISION_TOOLSET if need_vision else None
     for r in reversed(FRONTIER_RULERS):
         for name in (r["model"],) + tuple(r.get("aliases") or ()):
@@ -873,7 +885,9 @@ def difficulty_tier(task):
     都没有＝未测，**未测不是 L1**（水题也得测出来才算水题）。
     只有前沿档（2026-10-23 起允许）：≤30% 直接定 L3/L4；>30% 推定 L2，补便宜档才能切 L1|L2。
     """
-    base = {"task_id": task.task_id, "tier": None, "级别来源": "未测", "可判定": False}
+    runtime = codex_runtime.task_tag(task.card)
+    base = {"task_id": task.task_id, "tier": None, "级别来源": "未测", "可判定": False,
+            "runtime": runtime}
     md = task.card.get("measuredDifficulty")
     if not isinstance(md, list) or not md:
         return False, {**base, "说明": "难度未测（measuredDifficulty 为空）——未测 ≠ L1"}

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import n7_codex as runner
 import n7_run
-from pipeline import codex_profile as profile, harness, qc
+from pipeline import codex_profile as profile, codex_runtime, harness, qc
 from pipeline.tasks import load_task
 
 
@@ -258,6 +258,166 @@ class CodexN7(unittest.TestCase):
         self.assertEqual(report["entry"]["nRuns"], 0)
         self.assertTrue(report["_partial"])
         self.assertTrue(any("vision" in fault for fault in report["_faults"]))
+
+    def test_runtime_selection(self):
+        # 一个默认 runtime + 任务卡 tag；未登记或 codex:false 的 runtime 不能顶默认。
+        self.assertEqual(codex_runtime.DEFAULT, "macos-arm64-py3.12-sci-v3")
+        self.assertEqual(profile.budget(False), profile.BUDGET)
+        self.assertEqual(profile.budget(True), profile.VISION_BUDGET)
+        self.assertEqual(codex_runtime.task_tag(self.task.card), codex_runtime.DEFAULT)
+        self.assertIsNone(codex_runtime.get("not-registered"))
+        for tag in ("macos-arm64-py3.12-sci-v3", "macos-arm64-py3.12-ext-v3",
+                    "macos-arm64-py3.12-bio-v2", "macos-arm64-py3.12-office-v1",
+                    "macos-arm64-py3.12-power-v4", "macos-arm64-py3.11-neuro-v1",
+                    "macos-arm64-py3.11-medical-v1"):
+            self.assertTrue(codex_runtime.codex_ok(tag), tag)
+        self.assertFalse(codex_runtime.codex_ok("examinee-qgis"))
+        self.task.card["evaluation"]["runtime"] = "macos-arm64-py3.12-ext-v3"
+        self.assertIn("pydicom", runner.exam_prompt(self.task))
+        # The fixture's archived probe belongs to sci-v3, not the ext card.
+        with self.assertRaisesRegex(ValueError, "probe"):
+            runner.judge(self.task, self.slot)
+        self.task.card["evaluation"].pop("runtime")
+
+        row = runner.judge(self.task, self.slot)
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        entry = dict(self.header, budget=profile.budget(True, codex_runtime.DEFAULT),
+                     rounds=[{**row, "thread": "r1", "vision": seen}],
+                     nRuns=1, fullPassRate=0, meanScore=row["score"])
+        self.assertTrue(profile.valid_entry(entry, self.task.task_id, "1.0", profile.PROFILE,
+                                            vision=True, runtime=codex_runtime.DEFAULT))
+        self.assertFalse(profile.valid_entry(entry, self.task.task_id, "1.0", profile.PROFILE,
+                                             vision=True, runtime="examinee-qgis"))
+
+        # 题面必须跟着 runtime 的 prompt 走，不能写死 sci-v3 的包列表。
+        fake = {"platform": codex_runtime.host_tag(), "codex": True,
+                "prompt": "FAKE-RUNTIME-PACKAGES"}
+        with patch.dict(codex_runtime.RUNTIMES, {"test-runtime": fake}):
+            self.task.card["evaluation"]["runtime"] = "test-runtime"
+            self.assertIn("FAKE-RUNTIME-PACKAGES", runner.exam_prompt(self.task))
+
+        # 任务卡换 runtime 后，旧 campaign 不能重放。
+        self.task.card["evaluation"]["runtime"] = "examinee-qgis"
+        with self.assertRaisesRegex(ValueError, "runtime or candidate profile changed"):
+            runner.replay(self.task, self.folder)
+
+        # 不支持的 runtime 不给 Codex 定级，原因写进前沿档的「缺」。
+        self.task.card["measuredDifficulty"] = [entry]
+        detail = qc.difficulty_tier(self.task)[1]
+        self.assertIn("runtime examinee-qgis 不支持 Codex", detail["前沿档"]["缺"])
+
+    def test_runtime_probe_and_replay(self):
+        for tag, spec in codex_runtime.RUNTIMES.items():
+            if not spec["codex"]:
+                continue
+            with self.subTest(tag=tag):
+                slot_item = self.events[1]["item"]
+                marker = spec["probe"]["marker"]
+                slot_item["aggregated_output"] = "ready\n" + marker + "\n"
+                self.events_file.write_text("\n".join(map(json.dumps, self.events)))
+                self.assertEqual(runner.completed_thread(self.slot, tag), "thread-1")
+                self.task.card["evaluation"]["runtime"] = tag
+                runner.save(self.folder / "campaign.json", dict(self.header, budget=profile.budget(False, tag)))
+                (self.folder / "prompt.txt").write_text(runner.exam_prompt(self.task))
+                self.assertEqual(runner.replay(self.task, self.folder)["entry"]["nRuns"], 1)
+                for wrong in ("prefix" + marker, marker + "-suffix", None,
+                              "ALE-SCI-V3-READY" if tag != codex_runtime.DEFAULT else "ALE-EXT-V3-READY"):
+                    slot_item["aggregated_output"] = wrong
+                    self.events_file.write_text("\n".join(map(json.dumps, self.events)))
+                    with self.assertRaisesRegex(ValueError, "probe"):
+                        runner.completed_thread(self.slot, tag)
+                    with self.assertRaisesRegex(ValueError, "probe"):
+                        runner.judge(self.task, self.slot)
+
+    def test_runtime_invalid_not_default(self):
+        row = runner.judge(self.task, self.slot)
+        trial = dict(self.header, rounds=[row], nRuns=1, fullPassRate=0, meanScore=row["score"])
+        self.assertIsNotNone(self.detail(trial)["tier"])
+        for value in ("", None, False, 0, [], {}):
+            with self.subTest(value=value):
+                self.task.card["evaluation"]["runtime"] = value
+                with self.assertRaises(ValueError):
+                    runner.exam_prompt(self.task)
+                outcome = self.detail(trial)
+                self.assertIsNone(outcome["tier"])
+                self.assertIn("不支持 Codex", outcome["前沿档"]["缺"])
+
+    def test_runtime_prompt_default_unchanged(self):
+        # 默认 runtime 的题面必须逐字保持旧 campaign 的口径，否则 replay 会误报。
+        prompt = runner.exam_prompt(self.task)
+        self.assertIn("Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、"
+                      "GeoPandas、pyproj、openpyxl", prompt)
+
+
+    def test_runtime_markers(self):
+        # 每个 runtime 的探针 marker 都要能通过；别的 marker 不能冒充。
+        tags = ("macos-arm64-py3.12-sci-v3", "macos-arm64-py3.12-bio-v2",
+                "macos-arm64-py3.12-ext-v3", "macos-arm64-py3.12-office-v1",
+                "macos-arm64-py3.12-power-v4", "macos-arm64-py3.11-neuro-v1",
+                "macos-arm64-py3.11-medical-v1")
+        for tag in tags:
+            marker = codex_runtime.get(tag)["probe"]["marker"]
+            events = copy.deepcopy(self.events)
+            events[1]["item"]["aggregated_output"] = marker
+            self.events_file.write_text("\n".join(map(json.dumps, events)))
+            self.assertEqual(runner.completed_thread(self.slot, tag), "thread-1")
+            events[1]["item"]["aggregated_output"] = marker + "-WRONG"
+            self.events_file.write_text("\n".join(map(json.dumps, events)))
+            with self.assertRaisesRegex(ValueError, "missing successful"):
+                runner.completed_thread(self.slot, tag)
+        events[1]["item"]["aggregated_output"] = "ALE-SCI"
+        self.events_file.write_text("\n".join(map(json.dumps, events)))
+        with self.assertRaisesRegex(ValueError, "missing successful"):
+            runner.completed_thread(self.slot)
+
+    def test_replay_non_default_runtime(self):
+        tag = "macos-arm64-py3.12-ext-v3"
+        spec = codex_runtime.get(tag)
+        self.task.card["evaluation"]["runtime"] = tag
+        header = {**self.header, "budget": profile.budget(False, tag),
+                  "taskSHA256": runner.tree_hash(Path(self.task.dir), task=True)}
+        runner.save(self.folder / "campaign.json", header)
+        (self.folder / "prompt.txt").write_text(runner.exam_prompt(self.task, False, spec))
+        harness.golden_solver(self.task, str(self.slot))
+        events = copy.deepcopy(self.events)
+        events[1]["item"]["aggregated_output"] = spec["probe"]["marker"]
+        self.events_file.write_text("\n".join(map(json.dumps, events)))
+        report = runner.replay(self.task, self.folder)
+        self.assertEqual(report["entry"]["nRuns"], 1)
+        self.assertEqual(report["entry"]["budget"]["runtime"], tag)
+
+    def test_formal_measurement_beats_pilot(self):
+        # 正式 v2 实测（哪怕更旧）必须压过更新的看图试测；两种排列都不许把 L3 顶成 L4 推定。
+        self.task.card["evaluation"]["visionRequired"] = True
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        rows = [{"thread": "p%d" % i, "outputSHA256": "a" * 64, "score": 0.0,
+                 "passed": False, "vision": seen} for i in range(10)]
+        pilot = dict(self.header, budget=profile.budget(True, codex_runtime.DEFAULT),
+                     rounds=rows, nRuns=10, fullPassRate=0, meanScore=0,
+                     measuredAt="2026-12-15")
+        formal = dict(model=qc.FRONTIER_MODEL, toolset=qc.VISION_TOOLSET,
+                      budget={"maxSteps": 30}, scorerVersion="1.0", nRuns=10,
+                      fullPassRate=0.2, meanScore=0.5, measuredAt="2020-01-01")
+        for entries in ([pilot, formal], [formal, pilot]):
+            hit, _why, ver = qc._frontier_run(entries, "1.0", self.task)
+            self.assertIs(hit, formal)
+            self.assertEqual(ver, "frontier-v2")
+
+    def test_invalid_runtime_is_not_default(self):
+        # 只有字段缺失才用默认；显式无效值不能被 `or DEFAULT` 吞掉。
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        entry = dict(self.header, rounds=[{"thread": "r1", "outputSHA256": "a" * 64,
+                                           "score": 0.0, "passed": False, "vision": seen}],
+                     nRuns=1, fullPassRate=0, meanScore=0)
+        for value in ("", None, False, 0, [], {}):
+            self.task.card["evaluation"]["runtime"] = value
+            self.assertEqual(codex_runtime.task_tag(self.task.card), value)
+            self.assertFalse(codex_runtime.codex_ok(value))
+            self.task.card["measuredDifficulty"] = [entry]
+            detail = qc.difficulty_tier(self.task)[1]
+            self.assertIn("不支持 Codex", detail["前沿档"]["缺"])
+        with self.assertRaises(ValueError):
+            runner.exam_prompt(self.task)
 
 
 if __name__ == "__main__":
