@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 
-from . import codex_profile, harness
+from . import codex_profile, frontier, harness
 
 # ---- §6.3 难度分级 / §7 用途 的两组常量（2026-10-14 口径变更） ----
 # §6.3.1 考生模型（2026-11-16）。两档管法不同：
@@ -751,6 +751,7 @@ def _frontier_run(md, cur_ver, task=None):
     回落到它时按 §6.3 降推定并提示重测；看图预算本身也还没转正，验签只返回
     `codex-frontier-vision-pilot`，由 `_external_hedge` 降推定。"""
     need_vision = bool(((task.card.get("evaluation") or {}).get("visionRequired"))) if task else False
+    md = [e for e in md if not frontier.not_for_grading(e)]
     trials = [e for e in md if task and not codex_profile.is_legacy(e)
               and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE, vision=need_vision)]
     # 看图题只有文本预算的 Codex 测量时不能直接判「未测」：按 §6.3 仍给级、降推定并提示重测。
@@ -760,6 +761,7 @@ def _frontier_run(md, cur_ver, task=None):
     best = max(trials or fallback, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
     compatible = declared is None or codex_profile.canonical(declared) == codex_profile.PROFILE
+    pilot = None
     if compatible and codex_profile.QUALIFIED and trials:
         from n7_codex import tree_hash
         from pathlib import Path
@@ -767,6 +769,10 @@ def _frontier_run(md, cur_ver, task=None):
             if entry["nRuns"] >= FRONT_MIN_RUNS:
                 ruler = codex_profile.verified_ruler(entry)
                 if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
+                    if ruler == codex_profile.VISION_RULER:
+                        # 视觉试测仅能提供推定，先查是否已存在正式的同版测量。
+                        pilot = (entry, "", ruler)
+                        break
                     return entry, "", ruler
     whys = []
     prefer = VISION_TOOLSET if need_vision else None
@@ -776,6 +782,8 @@ def _frontier_run(md, cur_ver, task=None):
             if e:
                 return e, "", r["id"]
             whys.append(why)
+    if pilot is not None:
+        return pilot
     if best:
         # 没有通过签名/轮次门槛的 Codex 测量：仍参与定级，但版本标成未核验，由 _external_hedge 降推定。
         return best, "", "codex-unverified"
@@ -788,6 +796,7 @@ def _cheap_pool(md, cur_ver, prefer=None):
     合并而不是挑一条：作者想要 L1 就挑满分的模型、想进测试集就挑 0 分的模型，名单一放开这就是现成的
     口子；合并后多测一个模型只会让满分率往各模型的平均靠。考法不同的不合并（旧考法偏硬、看图考法
     另算），只取排序最靠前的那一组，排序键与 _latest_agent_run 一致。"""
+    md = [e for e in md if not frontier.not_for_grading(e)]
     got, whys = [], []
     for m in CHEAP_MODELS:
         e, why = _latest_agent_run(md, m, cur_ver, prefer)

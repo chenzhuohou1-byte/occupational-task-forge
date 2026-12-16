@@ -110,6 +110,12 @@ class CodexN7(unittest.TestCase):
             d = self.detail({**vision_trial,"signature":vision_sig}, vision=True)
             self.assertEqual((d["tier"],d["级别来源"]), ("L4","推定"))
             self.assertEqual(d["前沿档"]["前沿档版本"], profile.VISION_RULER)
+            gateway_vision = dict(old, toolset=qc.VISION_TOOLSET)
+            signed_pilot = {**vision_trial, "signature":vision_sig}
+            for pair in ((gateway_vision, signed_pilot), (signed_pilot, gateway_vision)):
+                kept = self.detail(*pair, vision=True)
+                self.assertEqual((kept["tier"], kept["级别来源"], kept["前沿档"]["前沿档版本"]),
+                                 ("L3", "实测", "frontier-v2"))
             self.task.card["evaluation"]["codexProfile"] = "other-runtime"
             self.assertEqual(self.detail(signed,old)["tier"], "L3")
             del self.task.card["evaluation"]["codexProfile"]
@@ -201,6 +207,21 @@ class CodexN7(unittest.TestCase):
                                                           "image_url":"data:image/png;base64,not-base64"}]}}))
         with self.assertRaisesRegex(ValueError, "malformed input_image"):
             runner.vision_calls([rollout])
+
+    def test_reject_header_only_and_empty_evidence(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (2, 3, 4)).save(buf, format="PNG")
+        fragment = base64.b64encode(buf.getvalue()[:48]).decode()
+        rollout = self.root / "fake.jsonl"
+        rollout.write_text(json.dumps({"type":"response_item", "payload":{
+            "type":"custom_tool_call_output", "call_id":"demo",
+            "output":[{"type":"input_image", "image_url":"data:image/png;base64," + fragment}]}}))
+        with self.assertRaisesRegex(ValueError, "malformed input_image"):
+            runner.vision_calls([rollout])
+        runner.save(self.slot / "view_image.json", {"images":0, "routes":{}, "delivered":[]})
+        with self.assertRaises(ValueError):
+            runner.vision_summary(self.slot)
 
     def test_vision_evidence_recomputed(self):
         # 汇总必须和逐图记录一致；空 delivered 却写 images=1 不能算有效证据。

@@ -126,6 +126,10 @@ def valid_entry(entry, task_id, version, wanted=None, vision=None):
     if not matches(entry, task_id, version, wanted, vision):
         return False
     need_vision = has_vision(entry) if vision is None else bool(vision)
+    return valid_rounds(entry, need_vision)
+
+
+def valid_rounds(entry, need_vision=False):
     rows = entry.get("rounds")
     if not isinstance(rows, list) or not rows or type(entry.get("nRuns")) is not int or len(rows) != entry["nRuns"]:
         return False
