@@ -62,6 +62,32 @@ class MockLLMClient(LLMClient):
                          completion_tokens=8, model=self.model)
 
 
+class GatewayMeasurementFault(RuntimeError):
+    """The configured route did not produce a verifiable complete response."""
+
+
+def pilot_stream_seconds():
+    """Optional limit on elapsed time at stream line boundaries, separate from socket idle time."""
+    seconds = int(os.getenv("ALE_PILOT_STREAM_SECONDS", "0"))
+    if seconds < 0:
+        raise ValueError("ALE_PILOT_STREAM_SECONDS must be nonnegative")
+    return seconds
+
+
+def _validate_completion_usage(data, limit):
+    if not limit:
+        return
+    usage = data.get("usage")
+    if usage is None:
+        return  # missing telemetry cannot establish a token count
+    if not isinstance(usage, dict):
+        raise GatewayMeasurementFault("invalid gateway usage")
+    if "completion_tokens" in usage:
+        used = usage["completion_tokens"]
+        if type(used) is not int or used < 0 or used > limit:
+            raise GatewayMeasurementFault("invalid completion_tokens or request budget exceeded")
+
+
 class OpenAICompatClient(LLMClient):
     def __init__(self, cfg):
         self.cfg = cfg
@@ -69,6 +95,10 @@ class OpenAICompatClient(LLMClient):
         self.api_key = getattr(cfg, "api_key", "") or os.environ.get(cfg.api_key_env, "")
         # 默认请求不变；只在网关明确拒绝 max_tokens 时切到新版参数，后续步骤复用。
         self._token_limit_field = "max_tokens"
+        # A strict pilot binds one HTTP attempt to one receipt. Never negotiate by resending.
+        self.strict_limit_field = None
+        self.expected_response = None
+        self.response_model = None
 
     def chat(self, messages, **kw):
         payload = {
@@ -80,7 +110,7 @@ class OpenAICompatClient(LLMClient):
         # 故显式给足；默认 16000。注意：预算给太大时某些网关会因生成时间过长而 504。
         max_tokens = int(os.environ.get("ALE_LLM_MAX_TOKENS", "16000"))
         if max_tokens > 0:
-            payload[self._token_limit_field] = max_tokens
+            payload[self.strict_limit_field or self._token_limit_field] = max_tokens
         # 不少「始终思考」型模型不支持关闭思考，但认 reasoning_effort（flat 字段，如 low/high/max）。
         # 不降档则推理占满 token 预算 → content 返空；设 low 可让它尽快收束、把答案写进 content。
         effort = os.environ.get("ALE_LLM_REASONING_EFFORT", "").strip()
@@ -93,11 +123,15 @@ class OpenAICompatClient(LLMClient):
         if stream:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
+        if self.expected_response:
+            self.response_model = None
+        stream_seconds = pilot_stream_seconds() if self.expected_response and stream else 0
+        token_cap = max_tokens if self.expected_response and max_tokens > 0 else 0
         ctx = _ssl_context(getattr(self.cfg, "verify_ssl", True))
         # 网关偶发 connection reset / 超时，自动重试几次（指数退避）。
         # 超时给到 900s：盲解一条真实任务的输出动辄两万多 completion token，
         # 原来写死的 180s 会在推理型模型上稳定超时（实测 N7 造价那条撞到过）。
-        attempts = int(os.environ.get("ALE_LLM_RETRIES", "3"))
+        attempts = 1 if self.strict_limit_field else int(os.environ.get("ALE_LLM_RETRIES", "3"))
         timeout = int(os.environ.get("ALE_LLM_TIMEOUT", "900"))
         last = None
         i = 0
@@ -109,15 +143,29 @@ class OpenAICompatClient(LLMClient):
                          "Authorization": "Bearer " + self.api_key})
             try:
                 t0 = time.time()
+                deadline = time.monotonic() + stream_seconds if stream_seconds else None
                 with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
                     headers = _keep_headers(r.headers)
-                    data = _read_stream(r) if stream else json.loads(r.read())
-                # 网关偶发回 200 但 choices 为 null（错误信封，如上游超时）：当瞬时故障重试，
-                # 而不是让 `None[0]` 抛 TypeError 绕过重试（实测 ward 那条一个槽位连挂三次）
+                    data = (_read_stream(r, self.expected_response, deadline=deadline, token_cap=token_cap)
+                            if stream else json.loads(r.read()))
+                # 网关偶发回 200 但 choices 为 null（错误信封，如上游超时）：旧调用当瞬时故障重试。
                 if not (isinstance(data, dict) and data.get("choices")):
-                    raise ConnectionError("网关返回无 choices：%s" % json.dumps(data, ensure_ascii=False)[:300])
-                usage = data.get("usage") or {}
+                    error = "网关返回无 choices：%s" % json.dumps(data, ensure_ascii=False)[:300]
+                    if self.expected_response:
+                        raise GatewayMeasurementFault(error)
+                    raise ConnectionError(error)
                 choice = data["choices"][0]
+                if self.expected_response:
+                    actual = data.get("model")
+                    if actual != self.expected_response:
+                        raise GatewayMeasurementFault("responseModel mismatch: expected %r, got %r" %
+                                                      (self.expected_response, actual))
+                    if data.get("error") or choice.get("finish_reason") not in ("stop", "length"):
+                        raise GatewayMeasurementFault("网关响应包含错误或异常 finish_reason=%r" %
+                                                      choice.get("finish_reason"))
+                    _validate_completion_usage(data, token_cap)
+                    self.response_model = actual
+                usage = data.get("usage") or {}
                 detail = usage.get("completion_tokens_details") or {}
                 return LLMResult(
                     text=choice["message"].get("content") or "",
@@ -135,6 +183,8 @@ class OpenAICompatClient(LLMClient):
                          "headers": headers, "stream": data.get("_stream")})
             except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, ValueError) as e:
                 last = e
+                if self.strict_limit_field:
+                    raise GatewayMeasurementFault("strict pilot request failed. Check the receipt and limit field before any further request") from e
                 if "max_tokens" in payload and _requires_completion_tokens(e):
                     # 参数协商不是测量故障重试，不消耗 retries；预算数值、effort、考法均不变。
                     # 一次 chat 最多切换一次，不因其他 400 猜参数或偷偷关思考。
@@ -177,7 +227,7 @@ def _keep_headers(h):
         return {}
 
 
-def _read_stream(resp):
+def _read_stream(resp, expected_response=None, *, deadline=None, token_cap=0):
     """把 SSE 流（data: {...} 行）拼回非流式响应的形状，下游解析不用改。
 
     另在 `_stream` 里留统计：各类 delta 键出现次数、reasoning_content / tool_calls 原文、
@@ -191,6 +241,9 @@ def _read_stream(resp):
     abort_at = int(os.environ.get("ALE_LLM_ABORT_MARKUP", "0") or 0)
     n_markup, aborted, carry = 0, False, ""
     for raw in resp:
+        # A keep-alive comment resets the socket idle clock but not this deadline.
+        if deadline is not None and time.monotonic() >= deadline:
+            raise GatewayMeasurementFault("pilot stream time limit reached before completion")
         line = raw.decode("utf-8", "ignore").strip()
         if not line.startswith("data:"):
             continue
@@ -199,10 +252,18 @@ def _read_stream(resp):
             saw_done = True
             break
         j = json.loads(d)
+        _validate_completion_usage(j, token_cap)
         if j.get("error"):
-            raise ConnectionError("网关流内报错：%s" % json.dumps(j["error"], ensure_ascii=False)[:300])
+            error = "网关流内报错：%s" % json.dumps(j["error"], ensure_ascii=False)[:300]
+            if expected_response:
+                raise GatewayMeasurementFault(error)
+            raise ConnectionError(error)
         n += 1
-        model = j.get("model") or model
+        actual = j.get("model")
+        if expected_response and actual and actual != expected_response:
+            raise GatewayMeasurementFault("responseModel mismatch: expected %r, got %r" %
+                                          (expected_response, actual))
+        model = actual or model
         if j.get("usage"):
             usage = j["usage"]
         piece = []
@@ -226,6 +287,8 @@ def _read_stream(resp):
             if n_markup >= abort_at:
                 aborted, fin = True, "length"
                 break
+    if expected_response and not aborted and not (saw_done and fin):
+        raise GatewayMeasurementFault("网关流未完整结束（[DONE]=%s，finish_reason=%r）" % (saw_done, fin))
     if not n:
         raise ConnectionError("网关流式响应为空")
     return {"model": model, "usage": usage,

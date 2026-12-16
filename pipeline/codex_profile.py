@@ -42,6 +42,10 @@ def matches(entry, task_id, version):
 def valid_entry(entry, task_id, version):
     if not matches(entry, task_id, version):
         return False
+    return valid_rounds(entry)
+
+
+def valid_rounds(entry):
     rows = entry.get("rounds")
     if not isinstance(rows, list) or not rows or type(entry.get("nRuns")) is not int or len(rows) != entry["nRuns"]:
         return False
