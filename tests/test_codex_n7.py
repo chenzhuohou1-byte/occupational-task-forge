@@ -1,5 +1,7 @@
 """Offline checks for candidate provenance, regrading, ruler selection and split eligibility."""
+import base64
 import copy
+import io
 import json
 from pathlib import Path
 import shutil
@@ -90,6 +92,11 @@ class CodexN7(unittest.TestCase):
             "first":key.with_suffix(".pub").read_text().strip(),
             "author":author.with_suffix(".pub").read_text().strip(),
         }}}
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        vision_trial = {**trial, "budget": profile.VISION_BUDGET,
+                        "rounds": [{**r, "vision": seen} for r in trial["rounds"]]}
+        vision_sig = subprocess.check_output(["ssh-keygen","-Y","sign","-f",str(key),"-n","ale-n7"],
+                                             input=profile.signable(vision_trial)).decode()
         with patch.dict(profile.QUALIFIED, reg):
             signed = {**trial,"signature":sig}
             self.assertEqual(self.detail(author_entry,old)["前沿档"]["前沿档版本"], "frontier-test")
@@ -100,6 +107,15 @@ class CodexN7(unittest.TestCase):
             d = self.detail(signed,old)
             self.assertEqual((d["tier"],d["级别来源"],d["前沿档"]["前沿档版本"]), ("L4","实测","frontier-test"))
             self.assertEqual(self.detail(signed,vision=True)["级别来源"], "推定")
+            d = self.detail({**vision_trial,"signature":vision_sig}, vision=True)
+            self.assertEqual((d["tier"],d["级别来源"]), ("L4","推定"))
+            self.assertEqual(d["前沿档"]["前沿档版本"], profile.VISION_RULER)
+            gateway_vision = dict(old, toolset=qc.VISION_TOOLSET)
+            signed_pilot = {**vision_trial, "signature":vision_sig}
+            for pair in ((gateway_vision, signed_pilot), (signed_pilot, gateway_vision)):
+                kept = self.detail(*pair, vision=True)
+                self.assertEqual((kept["tier"], kept["级别来源"], kept["前沿档"]["前沿档版本"]),
+                                 ("L3", "实测", "frontier-v2"))
             self.task.card["evaluation"]["codexProfile"] = "other-runtime"
             self.assertEqual(self.detail(signed,old)["tier"], "L3")
             del self.task.card["evaluation"]["codexProfile"]
@@ -110,6 +126,15 @@ class CodexN7(unittest.TestCase):
             self.assertEqual(self.detail(signed,old)["tier"], "L3")
         self.assertFalse(qc.purpose_tier_ok("测试集","L2","推定")[0])
 
+    def test_plain_task_rejects_vision_budget(self):
+        # 普通题不认看图预算：即使 10 轮全带证据，vision=False 的入口也必须拒绝。
+        row = runner.judge(self.task, self.slot)
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        entry = dict(self.header, budget=profile.VISION_BUDGET,
+                     rounds=[{**row, "thread": str(i), "vision": seen} for i in range(10)],
+                     nRuns=10, fullPassRate=0, meanScore=row["score"])
+        self.assertIsNone(self.detail(entry)["tier"])
+
     def test_backlog(self):
         base = dict(model=qc.FRONTIER_MODEL, budget={"maxSteps":30}, scorerVersion="1.0",
                     toolset=qc.AGENT_TOOLSET, nRuns=10, fullPassRate=0.4, meanScore=0.5)
@@ -118,6 +143,121 @@ class CodexN7(unittest.TestCase):
         cheap = {**base, "model":"glm-5.3-flash","nRuns":3,"fullPassRate":1.0}
         self.assertEqual(self.detail(cheap,{**base,"toolset":qc.LEGACY_AGENT_TOOLSET})["级别来源"], "实测")
         self.assertEqual(self.detail({**cheap,"fullPassRate":0.6667})["级别来源"], "推定")
+
+    def test_vision_budget(self):
+        # 看图不是独立 profile：同一个前沿档多一套预算，但 visionRequired 必须带逐轮送达证据。
+        row = runner.judge(self.task, self.slot)
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        vision = dict(self.header, budget=profile.VISION_BUDGET,
+                      rounds=[{**row, "thread": "v1", "vision": seen}],
+                      nRuns=1, fullPassRate=0, meanScore=row["score"])
+        self.assertTrue(profile.valid_entry(vision, self.task.task_id, "1.0", profile.PROFILE, vision=True))
+        self.assertTrue(profile.valid_entry(vision, self.task.task_id, "1.0", profile.PROFILE))
+        self.assertFalse(profile.valid_entry(vision, self.task.task_id, "1.0", profile.PROFILE, vision=False))
+        text = dict(self.header, rounds=[{**row, "thread": "v1"}],
+                    nRuns=1, fullPassRate=0, meanScore=row["score"])
+        self.assertFalse(profile.valid_entry(text, self.task.task_id, "1.0", profile.PROFILE, vision=True))
+        self.assertTrue(profile.valid_entry(text, self.task.task_id, "1.0", profile.PROFILE, vision=False))
+        no_evidence = {**vision, "rounds": [{**row, "thread": "v1"}]}
+        self.assertFalse(profile.valid_entry(no_evidence, self.task.task_id, "1.0", profile.PROFILE))
+        self.assertFalse(profile.valid_entry(no_evidence, self.task.task_id, "1.0", profile.PROFILE, vision=True))
+        legacy = {**vision, "profile": profile.LEGACY_VISION_PROFILE, "toolset": profile.LEGACY_VISION_TOOLSET}
+        self.assertTrue(profile.valid_entry(legacy, self.task.task_id, "1.0", profile.PROFILE, vision=True))
+        self.assertEqual(profile.profile_of(legacy), profile.PROFILE)
+        self.assertTrue(profile.is_legacy(legacy))
+        self.assertIsNone(self.detail(legacy, vision=True)["tier"])
+        self.assertIsNone(profile.profile_of({"profile": "codex-other-v9"}))
+        # 像素路由：view_image 与 code 模式注入都算已登记，其余一律 unknown
+        self.assertEqual(runner.route_of("image((await tools.view_image({path:'a.png'})).image_url)"),
+                         "view_image")
+        self.assertEqual(runner.route_of("store('view', x); await eval(load('view'))"), "code_mode")
+        self.assertEqual(runner.route_of("text('hello')"), "unknown")
+        self.assertEqual(set(profile.VISION_ROUTES), {"view_image", "code_mode"})
+
+    def test_vision_calls_mixed_output(self):
+        # 同一 call 先落纯文本 "ok"、再落 [text, image]：文本跳过，图片仍只计 1 张。
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (3, 2), (1, 2, 3)).save(buf, "PNG")
+        data = base64.b64encode(buf.getvalue()).decode()
+        records = [
+            {"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1",
+                                               "input":"await tools.view_image({path:'input/a.png'})"}},
+            {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1",
+                                               "output":"ok"}},
+            {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1",
+                                               "output":[{"type":"input_text","text":"ok"},
+                                                         {"type":"input_image",
+                                                          "image_url":"data:image/png;base64," + data}]}},
+            {"type":"event_msg","payload":{"item":{"type":"ImageView","path":"file:///input/a.png"}}},
+        ]
+        rollout = self.root / "rollout-thread-1.jsonl"
+        rollout.write_text("\n".join(json.dumps(r) for r in records))
+        images, viewed, bodies = runner.vision_calls([rollout])
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["route"], "view_image")
+        self.assertEqual((images[0]["width"], images[0]["height"]), (3, 2))
+        self.assertEqual(viewed, ["/input/a.png"])
+        # 纯文本 output 不报错；看起来是图但解不出来，必须是明确的测量故障。
+        rollout.write_text(json.dumps(records[1]))
+        self.assertEqual(runner.vision_calls([rollout]), ([], [], {}))
+        rollout.write_text(json.dumps(
+            {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1",
+                                               "output":[{"type":"input_image",
+                                                          "image_url":"data:image/png;base64,not-base64"}]}}))
+        with self.assertRaisesRegex(ValueError, "malformed input_image"):
+            runner.vision_calls([rollout])
+
+    def test_reject_header_only_and_empty_evidence(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (2, 3, 4)).save(buf, format="PNG")
+        fragment = base64.b64encode(buf.getvalue()[:48]).decode()
+        rollout = self.root / "fake.jsonl"
+        rollout.write_text(json.dumps({"type":"response_item", "payload":{
+            "type":"custom_tool_call_output", "call_id":"demo",
+            "output":[{"type":"input_image", "image_url":"data:image/png;base64," + fragment}]}}))
+        with self.assertRaisesRegex(ValueError, "malformed input_image"):
+            runner.vision_calls([rollout])
+        runner.save(self.slot / "view_image.json", {"images":0, "routes":{}, "delivered":[]})
+        with self.assertRaises(ValueError):
+            runner.vision_summary(self.slot)
+
+    def test_vision_evidence_recomputed(self):
+        # 汇总必须和逐图记录一致；空 delivered 却写 images=1 不能算有效证据。
+        runner.save(self.slot / "view_image.json",
+                    {"images": 1, "routes": {"view_image": 1}, "delivered": []})
+        with self.assertRaisesRegex(ValueError, "images="):
+            runner.vision_summary(self.slot)
+        one = {"route":"view_image","callId":"c1","bytes":100,"width":3,"height":2,"sha256":"b" * 64}
+        two = {"route":"view_image","callId":"c1","bytes":200,"width":4,"height":5,"sha256":"c" * 64}
+        # 并行多图、逆序送达是合法正例：不按请求顺序配对，只按逐图记录重算。
+        runner.save(self.slot / "view_image.json",
+                    {"images": 2, "routes": {"view_image": 2}, "delivered": [two, one]})
+        seen = runner.vision_summary(self.slot)
+        self.assertEqual(seen["images"], 2)
+        self.assertEqual(seen["routes"], {"view_image": 2})
+        bad = dict(two, width=0)
+        runner.save(self.slot / "view_image.json",
+                    {"images": 2, "routes": {"view_image": 2}, "delivered": [bad, one]})
+        with self.assertRaisesRegex(ValueError, "width"):
+            runner.vision_summary(self.slot)
+        runner.save(self.slot / "view_image.json",
+                    {"images": 2, "routes": {"code_mode": 2}, "delivered": [two, one]})
+        with self.assertRaisesRegex(ValueError, "routes="):
+            runner.vision_summary(self.slot)
+
+    def test_replay_skips_invalid_vision_evidence(self):
+        header = {**self.header, "budget": profile.VISION_BUDGET}
+        runner.save(self.folder / "campaign.json", header)
+        (self.folder / "prompt.txt").write_text(runner.exam_prompt(self.task, True))
+        harness.golden_solver(self.task, str(self.slot))
+        runner.save(self.slot / "view_image.json",
+                    {"images": 1, "routes": {"view_image": 1}, "delivered": []})
+        report = runner.replay(self.task, self.folder)
+        self.assertEqual(report["entry"]["nRuns"], 0)
+        self.assertTrue(report["_partial"])
+        self.assertTrue(any("vision" in fault for fault in report["_faults"]))
 
 
 if __name__ == "__main__":

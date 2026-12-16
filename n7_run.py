@@ -346,7 +346,7 @@ def write_card(task, entry):
     只作展示与统计，这里不另写一份定级逻辑。定不出级时写 null。
     返回 (卡片是否被改写, 说明)。
     """
-    if frontier.not_for_grading(entry):
+    if frontier.not_for_card(entry):
         return False, "试测或提前筛退结果不可回填"
     if not entry.get("nRuns"):
         return False, "nRuns=0（全是测量故障），不回填"
@@ -634,7 +634,7 @@ def main():
         with open(sys.argv[i + 1], encoding="utf-8") as f:
             rep = json.load(f)
         entry = dict(rep["entry"])
-        if frontier.not_for_grading(entry) or rep.get("_screen"):
+        if frontier.not_for_card(entry) or rep.get("_screen"):
             sys.exit("试测或提前筛退结果不可回填")
         # 旧结果文件可能是 scorerVersion 修复前跑的（硬编码 "1.0"）。允许用
         # N7_SCORER_VERSION 显式重盖一次——必须人为确认"判分器真没改过"才该这么做，

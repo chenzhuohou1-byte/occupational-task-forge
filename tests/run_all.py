@@ -97,6 +97,7 @@ def main():
         _run("难度分级/用途闸门自测", ["tests/test_gates.py"])[0],
         _run("前沿选择器 / 筛退 / 身份校验", ["tests/test_frontier.py"])[0],
         _run("Codex 原件回放与定级", ["tests/test_codex_n7.py"])[0],
+        _run("Codex 看图试测与选择器", ["tests/test_frontier_vision.py"])[0],
         _run("网关 token 参数兼容自测", ["tests/test_llm_gateway.py"])[0],
         _run("网关试测流时限和用量上限", ["tests/test_stream_limits.py"])[0],
         _run("试测逐次用量记录", ["tests/test_receipt.py"])[0],

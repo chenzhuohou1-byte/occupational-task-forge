@@ -18,10 +18,11 @@ def main():
     p.add_argument('--policy', choices=['fixed', 'reject4'], default='fixed')
     p.add_argument('--resume', action='store_true')
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--vision-pilot', action='store_true', help='opt in to Codex GPT-6.2 visual pilot only')
     args = p.parse_args()
     if args.list:
         for name, r in frontier.ROUTES.items():
-            print(name, r.model, r.cli or 'OneAPI', 'v3 (signed)' if name == frontier.LEGACY_CODEX else 'pilot')
+            print(name, r.model, r.cli or 'OneAPI', 'text v3 (signed); vision pilot by opt-in' if name == frontier.LEGACY_CODEX else 'pilot')
         return 0
     if args.profile not in frontier.ROUTES or not args.task or not args.out:
         p.error('specify --profile, --task and --out')
@@ -41,11 +42,15 @@ def main():
     route = frontier.ROUTES[args.profile]
     env = dict(os.environ, N7_PROFILE=args.profile, N7_RUNS=str(args.runs), N7_POLICY=args.policy,
                N7_WRITE_CARD='0', N7_RESUME=str(int(args.resume)))
+    if args.vision_pilot and (args.profile != frontier.LEGACY_CODEX or not ev.get('visionRequired')):
+        p.error('vision pilot requires codex-gpt62-sol and a vision task')
     if route.cli:
-        if ev.get('visionRequired'):
-            p.error('Codex profile is text-only')
+        if ev.get('visionRequired') and not args.vision_pilot:
+            p.error('Codex profile is text-only unless --vision-pilot is selected on codex-gpt62-sol')
         cmd = ['n7_codex.py', str(task_path), str(out), '--runs', str(args.runs),
                '--profile', args.profile, '--policy', args.policy]
+        if args.vision_pilot:
+            cmd.append('--vision-pilot')
         if args.resume:
             cmd.append('--resume')
     else:
@@ -74,7 +79,7 @@ def main():
             p.error('set positive N7_MAX_STEPS and select python/engine/vision')
         cmd = ['n7_run.py']
     print(args.profile, route.model, task.task_id, args.runs, args.policy,
-          route.cli or env['N7_TOOLS'], '→', out, flush=True)
+          route.cli or env['N7_TOOLS'], 'vision-pilot' if args.vision_pilot else '', '→', out, flush=True)
     if args.dry_run:
         return 0
     cmd[0] = str(Path(__file__).with_name(cmd[0]))
