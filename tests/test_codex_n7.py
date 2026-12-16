@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import n7_codex as runner
 import n7_run
-from pipeline import codex_profile as profile, harness, qc
+from pipeline import codex_profile as profile, codex_runtime, harness, qc
 from pipeline.tasks import load_task
 
 
@@ -237,6 +237,55 @@ class CodexN7(unittest.TestCase):
         self.assertEqual(report["entry"]["nRuns"], 0)
         self.assertTrue(report["_partial"])
         self.assertTrue(any("vision" in fault for fault in report["_faults"]))
+
+    def test_runtime_selection(self):
+        # 一个默认 runtime + 任务卡 tag；未登记或 codex:false 的 runtime 不能顶默认。
+        self.assertEqual(codex_runtime.DEFAULT, "macos-arm64-py3.12-sci-v3")
+        self.assertEqual(profile.budget(False), profile.BUDGET)
+        self.assertEqual(profile.budget(True), profile.VISION_BUDGET)
+        self.assertEqual(codex_runtime.task_tag(self.task.card), codex_runtime.DEFAULT)
+        self.assertIsNone(codex_runtime.get("not-registered"))
+        for tag in ("macos-arm64-py3.12-sci-v3", "macos-arm64-py3.12-ext-v3",
+                    "macos-arm64-py3.12-bio-v2", "macos-arm64-py3.12-office-v1",
+                    "macos-arm64-py3.12-power-v4", "macos-arm64-py3.11-neuro-v1",
+                    "macos-arm64-py3.11-medical-v1"):
+            self.assertTrue(codex_runtime.codex_ok(tag), tag)
+        self.assertFalse(codex_runtime.codex_ok("examinee-qgis"))
+        self.task.card["evaluation"]["runtime"] = "macos-arm64-py3.12-ext-v3"
+        self.assertIn("pydicom", runner.exam_prompt(self.task))
+
+        row = runner.judge(self.task, self.slot)
+        seen = {"images": 1, "routes": {"view_image": 1}, "evidenceSHA256": "a" * 64}
+        entry = dict(self.header, budget=profile.budget(True, codex_runtime.DEFAULT),
+                     rounds=[{**row, "thread": "r1", "vision": seen}],
+                     nRuns=1, fullPassRate=0, meanScore=row["score"])
+        self.assertTrue(profile.valid_entry(entry, self.task.task_id, "1.0", profile.PROFILE,
+                                            vision=True, runtime=codex_runtime.DEFAULT))
+        self.assertFalse(profile.valid_entry(entry, self.task.task_id, "1.0", profile.PROFILE,
+                                             vision=True, runtime="examinee-qgis"))
+
+        # 题面必须跟着 runtime 的 prompt 走，不能写死 sci-v3 的包列表。
+        fake = {"platform": codex_runtime.host_tag(), "codex": True,
+                "prompt": "FAKE-RUNTIME-PACKAGES"}
+        with patch.dict(codex_runtime.RUNTIMES, {"test-runtime": fake}):
+            self.task.card["evaluation"]["runtime"] = "test-runtime"
+            self.assertIn("FAKE-RUNTIME-PACKAGES", runner.exam_prompt(self.task))
+
+        # 任务卡换 runtime 后，旧 campaign 不能重放。
+        self.task.card["evaluation"]["runtime"] = "examinee-qgis"
+        with self.assertRaisesRegex(ValueError, "runtime or candidate profile changed"):
+            runner.replay(self.task, self.folder)
+
+        # 不支持的 runtime 不给 Codex 定级，原因写进前沿档的「缺」。
+        self.task.card["measuredDifficulty"] = [entry]
+        detail = qc.difficulty_tier(self.task)[1]
+        self.assertIn("runtime examinee-qgis 不支持 Codex", detail["前沿档"]["缺"])
+
+    def test_runtime_prompt_default_unchanged(self):
+        # 默认 runtime 的题面必须逐字保持旧 campaign 的口径，否则 replay 会误报。
+        prompt = runner.exam_prompt(self.task)
+        self.assertIn("Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、"
+                      "GeoPandas、pyproj、openpyxl", prompt)
 
 
 if __name__ == "__main__":

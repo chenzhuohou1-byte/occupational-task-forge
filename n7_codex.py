@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-from pipeline import codex_profile as profile, harness
+from pipeline import codex_profile as profile, codex_runtime, harness
 from pipeline.tasks import load_task
 
 
@@ -52,17 +52,19 @@ def tree_hash(path, task=False):
     return profile.digest(files)
 
 
-def runtime(work):
-    # Limit the extra read grant to the pinned standalone interpreter tree.
-    base = Path.home() / ".local/share/uv/python/cpython-3.12.14-macos-aarch64-none"
-    python = base / "bin/python3.12"
-    if subprocess.check_output([str(python), "-IS", "--version"], text=True).strip() != "Python 3.12.14":
-        raise ValueError("missing candidate CPython 3.12.14")
-    venv = Path.home() / "ale-runtime/py312"
+def runtime(work, spec):
+    """按 runtime 注册项准备考生解释器、venv 和探针，返回沙箱只读放行目录。"""
+    python = Path(spec["python"]).expanduser()
+    version = spec["version"]
+    if subprocess.check_output([str(python), "-IS", "--version"], text=True).strip() != "Python " + version:
+        raise ValueError("missing candidate CPython %s for runtime" % version)
+    venv = Path(spec["venv"]).expanduser()
     executable = venv / "bin/python"
     if executable.resolve() != python.resolve():
         raise ValueError("candidate venv does not use the pinned interpreter")
-    packages = venv / "lib/python3.12/site-packages"
+    packages = venv / ("lib/python%s/site-packages" % ".".join(version.split(".")[:2]))
+    if not packages.is_dir():
+        raise ValueError("candidate venv has no site-packages for Python %s" % version)
     with (work / "software/sitecustomize.py").open("x") as stream:
         stream.write("import site\nsite.addsitedir(" + repr(str(packages)) + ")\n")
     launcher = work / "software/python3"
@@ -72,26 +74,14 @@ def runtime(work):
     launcher.chmod(0o755)
     probe = work / "software/check-runtime"
     with probe.open("x") as stream:
-        stream.write("#!/bin/sh\nexec software/python3 -c " + shlex.quote(PROBE) + "\n")
+        stream.write("#!/bin/sh\nexec software/python3 -c "
+                     + shlex.quote(codex_runtime.probe_script(spec)) + "\n")
     probe.chmod(0o755)
-    return [base.resolve(), packages.resolve()]
+    return [python.resolve().parent.parent, packages.resolve()]
 
 
-PROBE = """import sys
-from importlib.metadata import version
-expected = {"numpy":"2.5.4","scipy":"1.18.1","pandas":"3.0.6","pin":"4.1.0","rdkit":"2026.9.1",
-            "geopandas":"1.2.0","shapely":"2.2.0","pyproj":"3.8.0","pyogrio":"0.13.0","openpyxl":"3.1.5"}
-assert sys.version_info[:3] == (3,12,14)
-assert all(version(k) == v for k,v in expected.items())
-from rdkit import Chem
-import geopandas, pyogrio, pyproj, openpyxl, pinocchio, scipy.optimize, pandas
-assert Chem.MolFromSmiles('CC').GetNumAtoms() == 2
-assert pyproj.CRS.from_epsg(4326).is_geographic and pinocchio.SE3.Identity().isIdentity()
-print("ALE-SCI-V3-READY")
-"""
-
-
-def candidate(work, slot, prompt, paths, vision=False):
+def candidate(work, slot, prompt, paths, vision=False, budget=None):
+    budget = budget or profile.budget(vision)
     scratch = json.dumps(str(work / "_scratch"), ensure_ascii=False)
     fs = ('{":root"="deny",":minimal"="read",":slash_tmp"="deny",'
           '":workspace_roots"={"."="read","output"="write","_scratch"="write"},'
@@ -117,7 +107,7 @@ def candidate(work, slot, prompt, paths, vision=False):
         proc = subprocess.Popen(cmd + ["-"], stdin=subprocess.PIPE, stdout=events, stderr=log,
                                 cwd=work, env=env, text=True, start_new_session=True)
         try:
-            proc.communicate(prompt, timeout=profile.budget(vision)["wallSeconds"])
+            proc.communicate(prompt, timeout=budget["wallSeconds"])
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -322,13 +312,16 @@ def judge(task, slot):
             "score": raw["score"], "passed": raw["passed"]}
 
 
-def exam_prompt(task, vision=None):
+def exam_prompt(task, vision=None, spec=None):
     if vision is None:
         vision = bool(task.card["evaluation"].get("visionRequired"))
+    tag = codex_runtime.task_tag(task.card)
+    spec = spec or codex_runtime.require(tag)
+    if not spec.get("codex"):
+        raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
     head = ("独立完成任务，读取 input/，把成果写入 output/，临时文件写入 _scratch/。"
             "开始前执行 software/check-runtime 验证环境；如果失败，报告错误并结束本轮。"
-            "使用 software/python3（Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、"
-            "GeoPandas、pyproj、openpyxl）。\n")
+            "使用 software/python3（" + spec["prompt"] + "）。\n")
     if not vision:
         return head + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
     # 看图题：同一个前沿档，预算多一个内置 view_image。它只有 path，没有 crop，也不缩长边；
@@ -340,9 +333,12 @@ def exam_prompt(task, vision=None):
     return head + swap + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
 
 
-def run_slot(task, slot, prompt, vision=None):
+def run_slot(task, slot, prompt, vision=None, spec=None, budget=None):
     if vision is None:
         vision = bool(task.card["evaluation"].get("visionRequired"))
+    tag = codex_runtime.task_tag(task.card)
+    spec = spec or codex_runtime.require(tag)
+    budget = budget or profile.budget(vision, tag)
     slot.mkdir()
     with tempfile.TemporaryDirectory(prefix="ale_codex_") as tmp:
         work = Path(tmp).resolve()
@@ -353,7 +349,7 @@ def run_slot(task, slot, prompt, vision=None):
         tree_hash(work)
         (work / "_scratch").mkdir()
         (work / "software").mkdir(exist_ok=True)
-        candidate(work, slot, prompt, runtime(work), vision)
+        candidate(work, slot, prompt, runtime(work, spec), vision, budget)
         tree_hash(work / "output")
         archived = slot / "output.partial"
         shutil.copytree(work / "output", archived)
@@ -361,18 +357,20 @@ def run_slot(task, slot, prompt, vision=None):
     row = judge(task, slot)
     save(slot / "result.json", row)
     save(slot / "profile.json", {"profile": profile.PROFILE, "toolset": profile.TOOLSET,
-                                 "budget": profile.budget(vision), "vision": vision})
+                                 "budget": budget, "runtime": tag, "vision": vision})
     return row
 
 
 def replay(task, folder):
     header = json.loads((folder / "campaign.json").read_text())
     version = str(task.card["evaluation"]["scorerVersion"])
-    if (not profile.matches(header, task.task_id, version)
+    tag = codex_runtime.task_tag(task.card)
+    spec = codex_runtime.require(tag)
+    if (not profile.matches(header, task.task_id, version, runtime=tag)
             or tree_hash(Path(task.dir), task=True) != header["taskSHA256"]):
-        raise ValueError("task contents, scorer or candidate profile changed")
+        raise ValueError("task contents, scorer, runtime or candidate profile changed")
     vision = profile.has_vision(header)
-    if (folder / "prompt.txt").read_text() != exam_prompt(task, vision):
+    if (folder / "prompt.txt").read_text() != exam_prompt(task, vision, spec):
         raise ValueError("exam prompt changed")
     rows, faults = [], []
     for slot in sorted(folder.glob("round-*")):
@@ -404,32 +402,46 @@ def replay(task, folder):
     entry = {k: v for k, v in header.items() if k != "requested"}
     entry.update(rounds=rows, nRuns=n, fullPassRate=round(sum(r["passed"] for r in rows)/n, 4) if n else None,
                  meanScore=round(sum(r["score"] for r in rows)/n, 4) if n else None)
-    if n and not profile.valid_entry(entry, task.task_id, version, header["profile"], vision=vision):
+    if n and not profile.valid_entry(entry, task.task_id, version, header["profile"],
+                                     vision=vision, runtime=tag):
         raise ValueError("invalid or duplicate trial")
     return {"task_id": task.task_id, "_partial": n != header["requested"], "_runsRequested": header["requested"],
             "_faults": faults, "entry": entry}
 
 
-def check_host():
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        raise ValueError("this profile requires an Apple Silicon macOS host")
+def check_host(spec=None):
+    spec = spec or codex_runtime.get(codex_runtime.DEFAULT)
+    host = codex_runtime.host_tag()
+    if spec.get("platform") != host:
+        raise ValueError("runtime requires %s, this host is %s"
+                         % (spec.get("platform"), host))
     if subprocess.check_output(["codex", "--version"], text=True).strip() != profile.CLI_VERSION:
         raise ValueError("requires " + profile.CLI_VERSION)
 
 
-def check_setup(public_key):
+def check_runtime(tag):
+    """验证一个已登记的 Codex runtime，不调用模型。"""
+    spec = codex_runtime.require(tag)
+    if not spec.get("codex"):
+        raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
+    check_host(spec)
+    with tempfile.TemporaryDirectory(prefix="ale_codex_runtime_") as tmp:
+        work = Path(tmp)
+        (work / "software").mkdir()
+        (work / "_scratch").mkdir()
+        runtime(work, spec)
+        subprocess.run(["software/check-runtime"], cwd=work, check=True)
+    print("Runtime %s verified." % tag)
+
+
+def check_setup(public_key, runtime_tag=None):
+    tag = runtime_tag or codex_runtime.DEFAULT
     keys = profile.QUALIFIED[profile.PROFILE]["publicKeys"]
     supplied = public_key.read_text().split()
     if len(supplied) < 2 or not any(supplied[:2] == key.split()[:2] for key in keys.values()):
         raise ValueError("public key is not registered for " + profile.PROFILE)
-    check_host()
-    with tempfile.TemporaryDirectory(prefix="ale_codex_setup_") as tmp:
-        work = Path(tmp)
-        (work / "software").mkdir()
-        (work / "_scratch").mkdir()
-        runtime(work)
-        subprocess.run(["software/check-runtime"], cwd=work, check=True)
-    print("Registered key, CLI and local science runtime verified.")
+    check_runtime(tag)
+    print("Registered key and CLI verified for runtime %s." % tag)
 
 
 def probe_vision(public_key):
@@ -450,10 +462,12 @@ def probe_vision(public_key):
         image.save(work / "input/probe.png")
         with tempfile.TemporaryDirectory(prefix="ale_codex_vision_slot_") as slot_dir:
             slot = Path(slot_dir)
-            grants = runtime(work)
+            spec = codex_runtime.get(codex_runtime.DEFAULT)
+            grants = runtime(work, spec)
             prompt = ("用内置 view_image 读 input/probe.png，把看到的数字写入 output/answer.txt（只写数字）。"
                       "开始前执行 software/check-runtime。")
-            candidate(work, slot, prompt, grants, vision=True)
+            candidate(work, slot, prompt, grants, vision=True,
+                      budget=profile.budget(True, codex_runtime.DEFAULT))
             answer = work / "output/answer.txt"
             if not answer.is_file() or "42" not in answer.read_text():
                 raise ValueError("vision probe: the model did not report 42")
@@ -470,6 +484,8 @@ def main():
     action = p.add_mutually_exclusive_group()
     action.add_argument("--check-setup", type=Path, metavar="PUBLIC_KEY",
                         help="check registered public key and local runtime without a model call")
+    action.add_argument("--check-runtime", metavar="TAG",
+                        help="verify a registered Codex runtime without a model call")
     action.add_argument("--probe-vision", type=Path, metavar="PUBLIC_KEY",
                         help="run one view_image round-trip to qualify the vision budget")
     action.add_argument("--replay", action="store_true")
@@ -480,6 +496,11 @@ def main():
         if args.task or args.campaign or args.sign_key:
             p.error("--check-setup takes only a public key")
         check_setup(args.check_setup)
+        return 0
+    if args.check_runtime:
+        if args.task or args.campaign or args.sign_key:
+            p.error("--check-runtime takes only a runtime tag")
+        check_runtime(args.check_runtime)
         return 0
     if args.probe_vision:
         if args.task or args.campaign or args.sign_key:
@@ -501,21 +522,27 @@ def main():
 
 
 def campaign(task, folder, args):
+    tag = codex_runtime.task_tag(task.card)
+    spec = codex_runtime.require(tag)
+    if not spec.get("codex"):
+        raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
     if not args.replay:
         if args.runs < 1:
             raise ValueError("requires macOS and a positive number of trials")
-        check_host()
+        check_host(spec)
     vision = bool(task.card["evaluation"].get("visionRequired"))
+    budget = profile.budget(vision, tag)
     if not (args.replay or args.resume):
         header = dict(model=profile.MODEL, toolset=profile.TOOLSET, profile=profile.PROFILE,
-                      budget=profile.budget(vision), cliVersion=profile.CLI_VERSION, taskId=task.task_id,
+                      budget=budget, cliVersion=profile.CLI_VERSION, taskId=task.task_id,
                       measuredAt=datetime.now(timezone.utc).isoformat(), requested=args.runs,
                       scorerVersion=str(task.card["evaluation"]["scorerVersion"]), taskSHA256=tree_hash(Path(task.dir), task=True))
         save(folder / "campaign.json", header)
-        prompt = exam_prompt(task, vision)
+        prompt = exam_prompt(task, vision, spec)
         (folder / "prompt.txt").write_text(prompt)
     header = json.loads((folder / "campaign.json").read_text())
     vision = profile.has_vision(header)
+    budget = header["budget"]
     report = replay(task, folder)
     if not args.replay:
         prompt = (folder / "prompt.txt").read_text()
@@ -524,7 +551,7 @@ def campaign(task, folder, args):
         for i in range(report["_runsRequested"] - done):
             slot = folder / ("round-%03d" % (offset + i + 1))
             try:
-                run_slot(task, slot, prompt, vision)
+                run_slot(task, slot, prompt, vision, spec, budget)
             except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 save(slot / "fault.json", {"reason": str(exc)})
                 break

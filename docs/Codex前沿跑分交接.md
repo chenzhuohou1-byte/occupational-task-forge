@@ -34,6 +34,46 @@
 
    自检检查公钥登记、CLI 版本、解释器和科学库。任务另需的专用软件及判分镜像也要在考机上备好；模型访问权限由个人登录账号提供。
 
+## 按题选 runtime（2026-12-15）
+
+任务卡用 `evaluation.runtime` 声明考机环境，缺省是 `macos-arm64-py3.12-sci-v3`。注册表在 `runtime/codex_runtimes.json`，由框架维护；任务卡只写 tag，不写路径。
+
+```sh
+# 验证某个 runtime 的解释器、venv、包版本和探针；不调用模型
+python3 n7_codex.py --check-runtime macos-arm64-py3.12-sci-v3
+```
+
+- `codex: true` 的 runtime 才能跑 Codex；`codex: false`（例如 `examinee-qgis`）会明确报错，继续走网关/Docker 或先把输入预渲染成 PNG。
+- runtime tag 会写进 `campaign.json` 的 `budget.runtime` 和签名报告；qc 只认同一个 tag 的测量，不同 runtime 的满分率不合并。
+- 改任务卡的 runtime 等于换考场：旧 campaign 不能重放，必须新建批次。
+- 新增 runtime 时先建 macOS venv + `pip freeze` lock，再登记 tag、probe 和题面提示；不要在 `runtime()` 里自动安装。
+
+已建好的 `macos-arm64-py3.12-ext-v3`（DICOM/SimpleITK/rasterio）可以这样复现：
+
+```sh
+uv venv --python "$HOME/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12" "$HOME/ale-runtime/py312-ext"
+uv pip install --python "$HOME/ale-runtime/py312-ext/bin/python" \
+  -c runtime/examinee/requirements.txt -r runtime/examinee/requirements.txt \
+  pydicom==3.0.2 SimpleITK==2.5.7 rasterio==1.5.2
+python3 n7_codex.py --check-runtime macos-arm64-py3.12-ext-v3
+```
+
+完整 lock 在 `runtime/examinee-ext/requirements-ext-macos.txt`。任务卡写 `"runtime": "macos-arm64-py3.12-ext-v3"` 后，runner 会自动用这个 venv；换包/换版本要升 tag。
+
+当前已建好的 macOS Codex runtime：
+
+| tag | venv | lock | 关键包 |
+|---|---|---|---|
+| `macos-arm64-py3.12-sci-v3` | `~/ale-runtime/py312` | `runtime/examinee/requirements.txt` | sci-v3 基础 |
+| `macos-arm64-py3.12-bio-v2` | `~/ale-runtime/py312-bio` | `runtime/examinee-bio/requirements-bio-macos.txt` | biopython/pysam/scanpy/anndata/scikit-image/tifffile/h5py |
+| `macos-arm64-py3.12-ext-v3` | `~/ale-runtime/py312-ext` | `runtime/examinee-ext/requirements-ext-macos.txt` | pydicom/SimpleITK/rasterio |
+| `macos-arm64-py3.12-office-v1` | `~/ale-runtime/py312-office` | `runtime/examinee-office-r/requirements-office-macos.txt` | python-docx/openpyxl |
+| `macos-arm64-py3.12-power-v4` | `~/ale-runtime/py312-power` | `runtime/examinee-power/requirements-power-macos.txt` | OpenDSSDirect/dss-python |
+| `macos-arm64-py3.11-neuro-v1` | `~/ale-runtime/py311-neuro` | `runtime/bench-neuro/requirements-neuro-macos.txt` | mne/wfdb/nibabel/nilearn |
+| `macos-arm64-py3.11-medical-v1` | `~/ale-runtime/py311-medical` | `runtime/bench-medical/requirements-medical-macos.txt` | 医学统计/表格栈（ECG/EEG 用 neuro） |
+
+每个 tag 都可用 `python3 n7_codex.py --check-runtime <tag>` 离线验证；`examinee-qgis` 仍是 `codex:false`，QGIS 只能走 Docker/网关。
+
 ## 每道题怎么跑
 
 以下命令都在框架仓根目录执行。设置本次任务和批次的路径，批次目录放在任务目录之外，首跑使用一个新目录。

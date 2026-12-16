@@ -7,11 +7,13 @@ import re
 import subprocess
 import tempfile
 
+from . import codex_runtime
+
 MODEL = "gpt-6.2-sol"
 TOOLSET = "external:codex-cli"
 PROFILE = "codex-macos-sci-v1"
 CLI_VERSION = "codex-cli 0.174.0-alpha.17"
-BUDGET = {"reasoningEffort": "high", "wallSeconds": 1500, "runtime": "macos-arm64-py3.12-sci-v3"}
+BUDGET = {"reasoningEffort": "high", "wallSeconds": 1500, "runtime": codex_runtime.DEFAULT}
 
 # 看图不是另一档考生：仍是同一个前沿档、同一个模型，只是题卡 visionRequired=true 时预算多一个
 # 内置 view_image。文本题继续用原 BUDGET，旧测量的 budget 逐字节仍成立；看图题用 VISION_BUDGET。
@@ -30,8 +32,8 @@ VISION_ROUTES = ("view_image", "code_mode")
 LEGACY_VISION_PROFILE = "codex-macos-sci-vision-v1"
 LEGACY_VISION_TOOLSET = "external:codex-cli-vision"
 PROFILES = {
-    PROFILE: {"toolset": TOOLSET, "budgets": (BUDGET, VISION_BUDGET)},
-    LEGACY_VISION_PROFILE: {"toolset": LEGACY_VISION_TOOLSET, "budgets": (VISION_BUDGET,)},
+    PROFILE: {"toolset": TOOLSET},
+    LEGACY_VISION_PROFILE: {"toolset": LEGACY_VISION_TOOLSET},
 }
 _CANONICAL = {LEGACY_VISION_PROFILE: PROFILE}
 
@@ -55,9 +57,10 @@ def digest(value):
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def budget(vision=False):
-    """同一前沿档的两套考试条件：文本题原预算，看图题多一条 view_image。"""
-    return VISION_BUDGET if vision else BUDGET
+def budget(vision=False, runtime=None):
+    """同一前沿档的考试条件：文本题原预算，看图题多一条 view_image；runtime 按任务卡选。"""
+    base = VISION_BUDGET if vision else BUDGET
+    return {**base, "runtime": runtime or codex_runtime.DEFAULT}
 
 
 def canonical(name):
@@ -101,9 +104,13 @@ def _row_vision_ok(row):
     return bool(re.fullmatch("[0-9a-f]{64}", str(seen.get("evidenceSHA256", ""))))
 
 
-def matches(entry, task_id, version, wanted=None, vision=None):
+def matches(entry, task_id, version, wanted=None, vision=None, runtime=None):
     """`wanted` 只认规范 profile；`vision` 显式指定预算：True 只认看图，False 只认文本，
-    None 时按条目自己的预算校验（看图条目仍会在 valid_entry 里要求逐轮证据）。"""
+    None 时按条目自己的预算校验（看图条目仍会在 valid_entry 里要求逐轮证据）。
+
+    `runtime` 指定考机环境；未显式给时取条目自己 `budget.runtime`（旧条目默认 sci-v3）。
+    无论哪种，都必须在注册表里、`codex: true`，且 budget 与本框架生成的完全一致——
+    防止手改 runtime 字段或混入别的环境。"""
     declared = entry.get("profile")
     found = profile_of(entry)
     if wanted is not None:
@@ -114,16 +121,20 @@ def matches(entry, task_id, version, wanted=None, vision=None):
         return False
     if vision is not None and bool(vision) != has_vision(entry):
         return False
+    tag = runtime or (entry.get("budget") or {}).get("runtime") or codex_runtime.DEFAULT
+    spec = codex_runtime.get(tag)
+    if spec is None or not spec.get("codex"):
+        return False
     spec = PROFILES[declared]
     return (entry.get("model") == MODEL and entry.get("toolset") == spec["toolset"]
             and entry.get("cliVersion") == CLI_VERSION
             and entry.get("taskId") == task_id and entry.get("scorerVersion") == version
             and isinstance(entry.get("measuredAt"), str) and entry["measuredAt"]
-            and entry.get("budget") in spec["budgets"])
+            and entry.get("budget") == budget(has_vision(entry), tag))
 
 
-def valid_entry(entry, task_id, version, wanted=None, vision=None):
-    if not matches(entry, task_id, version, wanted, vision):
+def valid_entry(entry, task_id, version, wanted=None, vision=None, runtime=None):
+    if not matches(entry, task_id, version, wanted, vision, runtime):
         return False
     need_vision = has_vision(entry) if vision is None else bool(vision)
     rows = entry.get("rounds")
