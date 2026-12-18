@@ -66,6 +66,7 @@ python3 n7_codex.py --check-runtime macos-arm64-py3.12-ext-v3
 |---|---|---|---|
 | `macos-arm64-py3.12-sci-v3` | `~/ale-runtime/py312` | `runtime/examinee/requirements.txt` | sci-v3 基础 |
 | `macos-arm64-py3.12-bio-v2` | `~/ale-runtime/py312-bio` | `runtime/examinee-bio/requirements-bio-macos.txt` | biopython/pysam/scanpy/anndata/scikit-image/tifffile/h5py |
+| `macos-arm64-py3.12-bio-leiden-v1` | `~/ale-runtime/py312-bio-leiden` | `runtime/examinee-bio/requirements-bio-leiden-macos.txt` | bio-v2 + igraph/leidenalg，实际 Leiden 探针 |
 | `macos-arm64-py3.12-ext-v3` | `~/ale-runtime/py312-ext` | `runtime/examinee-ext/requirements-ext-macos.txt` | pydicom/SimpleITK/rasterio |
 | `macos-arm64-py3.12-office-v1` | `~/ale-runtime/py312-office` | `runtime/examinee-office-r/requirements-office-macos.txt` | python-docx/openpyxl |
 | `macos-arm64-py3.12-power-v4` | `~/ale-runtime/py312-power` | `runtime/examinee-power/requirements-power-macos.txt` | OpenDSSDirect/dss-python |
@@ -73,6 +74,16 @@ python3 n7_codex.py --check-runtime macos-arm64-py3.12-ext-v3
 | `macos-arm64-py3.11-medical-v1` | `~/ale-runtime/py311-medical` | `runtime/bench-medical/requirements-medical-macos.txt` | 医学统计/表格栈（ECG/EEG 用 neuro） |
 
 每个 tag 都可用 `python3 n7_codex.py --check-runtime <tag>` 离线验证；`examinee-qgis` 仍是 `codex:false`，QGIS 只能走 Docker/网关。
+
+Leiden 题的独立考场用以下命令复现。若 CLI 不在 PATH，可在 `.env` 中写入 `N7_CODEX_BIN` 的绝对路径，或通过环境变量临时指定锁定版本的 CLI。
+
+runner 在需要启动新轮次的批次执行（含续跑）中先执行一次宿主依赖探针，失败即停止。每轮仍保留标尺要求的考生沙箱内探针证据。离线回放无需执行宿主依赖探针。
+
+```sh
+uv venv --python "$HOME/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12" "$HOME/ale-runtime/py312-bio-leiden"
+uv pip install --python "$HOME/ale-runtime/py312-bio-leiden/bin/python" -r runtime/examinee-bio/requirements-bio-leiden-macos.txt
+python3 n7_codex.py --check-runtime macos-arm64-py3.12-bio-leiden-v1
+```
 
 ## 每道题怎么跑
 
