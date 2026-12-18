@@ -88,7 +88,10 @@ def codex_bin():
         if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
             raise ValueError("N7_CODEX_BIN must be an absolute executable path")
         return str(binary.resolve())
-    return shutil.which("codex") or "codex"
+    binary = shutil.which("codex")
+    if not binary:
+        raise ValueError("Codex CLI not found; set N7_CODEX_BIN to the absolute path of the pinned executable")
+    return binary
 
 
 def candidate(work, slot, prompt, paths, route, vision=False, budget=None):
@@ -364,8 +367,8 @@ def run_slot(task, slot, prompt, route, vision=None):
     if vision is None:
         vision = bool(task.card["evaluation"].get("visionRequired"))
     tag = codex_runtime.task_tag(task.card)
-    spec = spec or codex_runtime.require(tag)
-    budget = budget or profile.budget(vision, tag)
+    spec = codex_runtime.require(tag)
+    budget = profile.budget(vision, tag)
     slot.mkdir()
     with tempfile.TemporaryDirectory(prefix="ale_codex_") as tmp:
         work = Path(tmp).resolve()
@@ -376,7 +379,8 @@ def run_slot(task, slot, prompt, route, vision=None):
         tree_hash(work)
         (work / "_scratch").mkdir()
         (work / "software").mkdir(exist_ok=True)
-        candidate(work, slot, prompt, runtime(work, spec), route, vision, budget)
+        paths = runtime(work, spec)
+        candidate(work, slot, prompt, paths, route, vision, budget)
         tree_hash(work / "output")
         archived = slot / "output.partial"
         shutil.copytree(work / "output", archived)
@@ -491,13 +495,17 @@ def check_runtime(tag):
     if not spec.get("codex"):
         raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
     check_host(spec)
+    check_dependencies(spec)
+    print("Runtime %s verified." % tag)
+
+
+def check_dependencies(spec):
     with tempfile.TemporaryDirectory(prefix="ale_codex_runtime_") as tmp:
         work = Path(tmp)
         (work / "software").mkdir()
         (work / "_scratch").mkdir()
         runtime(work, spec)
         subprocess.run(["software/check-runtime"], cwd=work, check=True)
-    print("Runtime %s verified." % tag)
 
 
 def check_setup(public_key, runtime_tag=None):
@@ -545,6 +553,8 @@ def probe_vision(public_key):
 
 
 def main():
+    from pipeline.config import _load_dotenv
+    _load_dotenv()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("task", type=Path, nargs="?")
     p.add_argument("campaign", type=Path, nargs="?")
@@ -639,6 +649,7 @@ def campaign(task, folder, args):
             save(folder / "report.json", report)
             return 1
         if not report.get("_pendingJudge") and report["_partial"] and not report.get("_screen"):
+            check_dependencies(spec)
             save(folder / "report.json", report)
             rows = report["entry"]["rounds"][:]
             offset = max((int(p.name.split("-")[1]) for p in folder.glob("round-*")), default=0)

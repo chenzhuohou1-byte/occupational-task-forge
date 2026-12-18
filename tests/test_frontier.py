@@ -56,7 +56,8 @@ class ProfileTests(unittest.TestCase):
                 return row
 
             with patch.dict(os.environ, {'N7_PROFILE': frontier.LEGACY_CODEX}), \
-                 patch.object(n7_codex, 'check_host'), patch.object(n7_codex, 'run_slot', side_effect=archived) as launch, \
+                 patch.object(n7_codex, 'check_host'), patch.object(n7_codex, 'check_dependencies'), \
+                 patch.object(n7_codex, 'run_slot', side_effect=archived) as launch, \
                  patch.object(n7_codex, 'judge', side_effect=lambda _t, slot: calls[slot]), \
                  patch.object(n7_codex.subprocess, 'run') as sign:
                 self.assertEqual(n7_codex.campaign(task, folder, args), 0)
@@ -261,7 +262,7 @@ class ProfileTests(unittest.TestCase):
             def read_report():
                 return json.loads((folder / 'report.json').read_text())
 
-            with patch.object(n7_codex, 'check_host'), \
+            with patch.object(n7_codex, 'check_host'), patch.object(n7_codex, 'check_dependencies'), \
                  patch.object(n7_codex, 'run_slot', side_effect=archive_then_judge_fault) as launch, \
                  patch.object(n7_codex, 'judge', side_effect=n7_codex.JudgeUnavailable('judge still unavailable')) as judge:
                 self.assertEqual(n7_codex.campaign(task, folder, args), 1)
