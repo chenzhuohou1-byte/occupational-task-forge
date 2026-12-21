@@ -1,5 +1,6 @@
 """Offline checks for candidate provenance, regrading, ruler selection and split eligibility."""
 import base64
+import argparse
 import copy
 import io
 import json
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import n7_codex as runner
 import n7_run
-from pipeline import codex_profile as profile, codex_runtime, harness, qc
+from pipeline import codex_profile as profile, codex_runtime, frontier, harness, qc
 from pipeline.tasks import load_task
 
 
@@ -328,6 +329,44 @@ class CodexN7(unittest.TestCase):
                         runner.completed_thread(self.slot, tag)
                     with self.assertRaisesRegex(ValueError, "probe"):
                         runner.judge(self.task, self.slot)
+
+    def test_failed_preflight_does_not_start_model(self):
+        runner.save(self.folder / "campaign.json", dict(self.header, requested=2))
+        args = argparse.Namespace(profile=frontier.LEGACY_CODEX, runs=2, policy="fixed",
+                                  replay=False, resume=True, sign_key=None, vision_pilot=False)
+        with patch.object(runner, "check_host"), \
+                patch.object(runner, "check_dependencies", side_effect=subprocess.CalledProcessError(1, "software/check-runtime")) as probe, \
+                patch.object(runner, "run_slot") as candidate:
+            with self.assertRaises(subprocess.CalledProcessError):
+                runner.campaign(self.task, self.folder, args)
+        probe.assert_called_once_with(codex_runtime.require(codex_runtime.DEFAULT))
+        candidate.assert_not_called()
+
+    def test_dependencies_once_per_campaign(self):
+        args = argparse.Namespace(profile=frontier.LEGACY_CODEX, runs=3, policy="fixed",
+                                  replay=False, resume=False, sign_key=None, vision_pilot=False)
+        folder = self.root / "new-campaign"
+        folder.mkdir()
+        def archive(task, slot, prompt, route, vision):
+            slot.mkdir()
+            (slot / "output").mkdir()
+            harness.golden_solver(task, str(slot))
+            events = copy.deepcopy(self.events)
+            events[0]["thread_id"] = slot.name
+            (slot / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+            return runner.judge(task, slot)
+        with patch.object(runner, "check_host"), \
+                patch.object(runner, "check_dependencies") as probe, \
+                patch.object(runner, "run_slot", side_effect=archive) as buy:
+            self.assertEqual(runner.campaign(self.task, folder, args), 0)
+            probe.assert_called_once()
+            self.assertEqual(buy.call_count, 3)
+            args.resume = True
+            self.assertEqual(runner.campaign(self.task, folder, args), 0)
+            args.resume, args.replay = False, True
+            self.assertEqual(runner.campaign(self.task, folder, args), 0)
+            probe.assert_called_once()
+            self.assertEqual(buy.call_count, 3)
 
     def test_runtime_invalid_not_default(self):
         row = runner.judge(self.task, self.slot)

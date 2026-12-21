@@ -21,6 +21,9 @@ from pipeline.tasks import load_task
 
 class VisionSwitch(unittest.TestCase):
     def setUp(self):
+        dependency_check = patch.object(runner, 'check_dependencies')
+        dependency_check.start()
+        self.addCleanup(dependency_check.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
