@@ -310,6 +310,52 @@ class LinuxRuntime(unittest.TestCase):
         self.assertFalse((directory/"ABCDEFGHIJ.ready").exists())
         self.assertEqual(json.loads((self.root/"calls").read_text())["exit"],124)
 
+    def test_inner_timeout_returns_status_and_accepts_next_command(self):
+        import time
+        linux.prepare(self.work)
+        directory = self.work / "_linux"
+        for i, data in enumerate((b"probe\n", b"run\ntimeout 1 sleep 5", b"run\ntrue")):
+            (directory / ("%010d.req" % i)).write_bytes(data)
+        child = argparse.Namespace(poll=lambda: 0 if (directory/"0000000002.ready").exists() else None)
+        with patch.object(linux, "execute", side_effect=[(0,b""),(124,b"timed out"),(0,b"ok")]):
+            records = linux.serve(child, self.spec, self.work, self.root/"calls", time.monotonic()+500)
+        self.assertEqual([c["exit"] for c in records], [0,124,0])
+        self.assertEqual(records[1]["limitSeconds"], linux.MAX_SECONDS)
+        self.assertEqual((directory/"0000000001.code").read_bytes(), b"124\n")
+        self.assertEqual((directory/"0000000001.out").read_bytes(), b"timed out")
+        self.assertEqual((directory/"0000000002.out").read_bytes(), b"ok")
+
+    def test_outer_timeout_near_shortened_deadline_still_stops(self):
+        linux.prepare(self.work)
+        directory = self.work / "_linux"
+        (directory/"0000000000.req").write_bytes(b"probe\n")
+        (directory/"0000000001.req").write_bytes(b"run\nsleep 500")
+        child = argparse.Namespace(poll=lambda: None)
+        with patch.object(linux,"execute",side_effect=[(0,b""),(124,b"")]), \
+                patch.object(linux.time,"monotonic",side_effect=[0,0,0,1,9.5]), \
+                self.assertRaisesRegex(RuntimeError, "Linux command timeout"):
+            linux.serve(child, self.spec, self.work, self.root/"calls", 10)
+        row = json.loads((self.root/"calls").read_text().splitlines()[-1])
+        self.assertEqual((row["limitSeconds"], row["elapsedMs"]), (9,8500))
+        self.assertFalse((directory/"0000000001.ready").exists())
+
+    def test_replay_only_allows_unambiguously_early_124(self):
+        slot = self.archive()
+        log = slot / "linux.jsonl"
+        probe, command = map(json.loads, log.read_text().splitlines())
+        command.update(exit=124, elapsedMs=115893)
+        def check(**fields):
+            log.write_text(json.dumps(probe)+"\n"+json.dumps({**command, **fields})+"\n")
+            return linux.receipt(slot,self.spec)
+        self.assertEqual(check(limitSeconds=300)["commands"],1)
+        for bad in ({}, {"limitSeconds":116}, {"limitSeconds":115}, {"limitSeconds":301},
+                    {"limitSeconds":300.0}, {"limitSeconds":True}, {"limitSeconds":300,"elapsedMs":-1},
+                    {"limitSeconds":300,"elapsedMs":299000}, {"limitSeconds":300,"elapsedMs":300000},
+                    {"limitSeconds":300,"exit":137}, {"limitSeconds":300,"exit":125},
+                    {"limitSeconds":300,"kind":"probe"}):
+            with self.subTest(fields=bad), self.assertRaisesRegex(ValueError,"invalid Linux evidence"):
+                check(**bad)
+
     def test_linux_signing_and_qc_are_separate(self):
         # Ephemeral test key and synthetic archive; no changes to the production registry.
         self.archive(10)
