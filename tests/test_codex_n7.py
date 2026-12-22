@@ -318,6 +318,14 @@ class CodexN7(unittest.TestCase):
                 self.events_file.write_text("\n".join(map(json.dumps, self.events)))
                 self.assertEqual(runner.completed_thread(self.slot, tag), "thread-1")
                 self.task.card["evaluation"]["runtime"] = tag
+                if profile.runtime_profile(tag) != profile.PROFILE:
+                    # Mac archive with a Linux label is invalid. Linux replay covers its
+                    # own usage and guest tool evidence in test_codex_linux.py.
+                    runner.save(self.folder / "campaign.json", dict(self.header, budget=profile.budget(False, tag)))
+                    with self.assertRaisesRegex(ValueError, "runtime or candidate profile changed"):
+                        runner.replay(self.task, self.folder)
+                    self.task.card["evaluation"].pop("runtime")
+                    continue
                 runner.save(self.folder / "campaign.json", dict(self.header, budget=profile.budget(False, tag)))
                 (self.folder / "prompt.txt").write_text(runner.exam_prompt(self.task))
                 self.assertEqual(runner.replay(self.task, self.folder)["entry"]["nRuns"], 1)

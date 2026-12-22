@@ -334,6 +334,36 @@
       "prompt": "Python 3.12，含 sci-v3 全部包，另含 OpenDSSDirect.py 与 dss-python（OpenDSS）",
       "codex": true
     },
+    "linux-amd64-godot472-v1": {
+      "backend": "docker-linux-amd64-v1",
+      "platform": "darwin-arm64",
+      "imageID": "sha256:78a694ce8842cc19e39a72e9fa30b1faf86206c75baeb4e084374b4686ccaebf",
+      "suite": "godot",
+      "dockerPlatform": "linux/arm64",
+      "cpus": 2,
+      "memoryMiB": 3072,
+      "probe": {
+        "marker": "ALE-LINUX-GODOT-78A694CE8842CC19"
+      },
+      "codex": true,
+      "prompt": "Godot / Xvfb",
+      "cliSHA256": "c0fc1890b1675edf8ec32491d8dedda41e6c03f23f3566a57a970203ff6abf06"
+    },
+    "linux-amd64-web-v1": {
+      "backend": "docker-linux-amd64-v1",
+      "platform": "darwin-arm64",
+      "imageID": "sha256:4816bda25a093c503bd58752179e9066261edeae4739b82191490d613903f9c2",
+      "suite": "web",
+      "dockerPlatform": "linux/arm64",
+      "cpus": 2,
+      "memoryMiB": 3072,
+      "probe": {
+        "marker": "ALE-LINUX-WEB-4816BDA25A093C50"
+      },
+      "codex": true,
+      "prompt": "Node / npm / Chromium / Python 3",
+      "cliSHA256": "c0fc1890b1675edf8ec32491d8dedda41e6c03f23f3566a57a970203ff6abf06"
+    },
     "examinee-qgis": {
       "platform": "linux-amd64",
       "codex": false,

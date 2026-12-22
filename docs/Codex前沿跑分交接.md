@@ -7,6 +7,8 @@
 | Codex CLI（frontier-v3） | 安装并登录指定版本的 Codex，准备匹配的 Apple Silicon 考机，登记自己的跑分公钥。 |
 | 已登记的网关模型（frontier-v2） | 配置自己的 iDev 网关凭据和任务运行环境。此路线无需安装 Codex。 |
 
+Linux 应用使用[独立考场及签名流程](Codex-Linux.md)。下文的 macOS 探针和公钥范围沿用原有环境。
+
 ## 首次使用 Codex
 
 1. 在框架仓干净的 `main` 上执行 `git pull --ff-only origin main`。私有数据仓单独检出，在自己的任务分支上改数据。把 `ALE_TASKS_DIR` 指向该数据仓。
