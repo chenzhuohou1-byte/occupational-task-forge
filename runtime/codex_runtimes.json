@@ -364,6 +364,21 @@
       "prompt": "Node / npm / Chromium / Python 3",
       "cliSHA256": "c0fc1890b1675edf8ec32491d8dedda41e6c03f23f3566a57a970203ff6abf06"
     },
+    "linux-amd64-gis-v1": {
+      "backend": "docker-linux-amd64-v1",
+      "platform": "linux-x86_64",
+      "imageID": "sha256:0d8c9b9a2234e4963c65fb0ac2ef658407b91124a5693cce6a0f90dd0f46b965",
+      "suite": "gis",
+      "dockerPlatform": "linux/amd64",
+      "cpus": 4,
+      "memoryMiB": 15259,
+      "probe": {
+        "marker": "ALE-LINUX-GIS-0D8C9B9A2234E496"
+      },
+      "codex": true,
+      "prompt": "QGIS / PDAL",
+      "cliSHA256": "e18b4d036fcb5e49b978d31846234eb4090ebc71dfb22db6b4bfe914a23af670"
+    },
     "examinee-qgis": {
       "platform": "linux-amd64",
       "codex": false,
