@@ -2,14 +2,21 @@
 
 ## 已登记的运行环境
 
-本档 `codex-linux-amd64-v1` 将 CLI 与专业软件分开运行。当前 CLI 位于 Apple Silicon Mac，Docker 服务端为 Linux ARM64，应用在仿真的 Linux AMD64 容器内运行。原生 x86 主机和其他资源配置须单独核验。结果使用独立的公钥名单和标尺，原 macOS 文本档 `frontier-v3` 的环境、预算与签名保持不变。看图仍按试测处理。
+本档 `codex-linux-amd64-v1` 将 CLI 与专业软件分开运行。Godot 和 Web 的 CLI 位于 Apple Silicon Mac，Docker 服务端为 Linux ARM64，应用在仿真的 Linux AMD64 容器内运行。GIS 使用原生 Linux x86_64 主机、CLI 和 Docker 服务端。结果使用独立的公钥名单和标尺，原 macOS 文本档 `frontier-v3` 的环境、预算与签名保持不变。看图仍按试测处理。
 
 | 题卡 evaluation.runtime | 容器内工具 | 每个容器的资源 |
 |---|---|---|
 | `linux-amd64-godot472-v1` | Godot 4.7.2、Xvfb | 2 核、3,072 MiB |
 | `linux-amd64-web-v1` | Python、Node、npm、Chromium | 2 核、3,072 MiB |
+| `linux-amd64-gis-v1` | QGIS 3.44.14、GDAL 3.13.3、PROJ 9、PDAL、pdal_wrench | 4 核、15,259 MiB（约 16 GB） |
 
 题卡还须写入 `evaluation.codexProfile` 为 `codex-linux-amd64-v1`。考场配置只取自 [框架注册表](../runtime/codex_runtimes.json)，包括 CLI 平台、Docker 平台、镜像完整 ID、CLI 二进制摘要和资源上限。应用探针和命令队列由框架控制。资格登记在 [codex_profile.py](../pipeline/codex_profile.py)，每个标签须与已核准的配置摘要一致。镜像在本机事先准备好，执行时不会下载镜像。
+
+## 原生 Linux 主机
+
+使用固定摘要的 Linux x86_64 CLI。Bubblewrap 需要在沙箱内重新执行该程序，框架将这一份二进制文件单独设为只读，不开放其上层目录。将 `TMPDIR` 指向本账号专用、权限为 0700 的独立工作目录，放在系统 /tmp 以外。这样可以保持系统临时目录禁读。工作目录、登录缓存、题包与签名私钥分开保存。
+
+需要通过经授权的 HTTPS 代理访问模型时，可在本次启动前显式设置 `N7_CODEX_HTTPS_PROXY`。该设置只传给宿主 CLI。考生命令不继承宿主环境，应用容器继续禁用外部网络。勿向仓库或日志写入代理地址或登录信息。替换镜像、CLI、资源或宿主平台都需要重新验证。当前 GIS 镜像未自动加载可选的 HDF 和 IceBridge 读取插件。依赖这两个插件的任务需另行验证。
 
 ## 开始前
 

@@ -112,7 +112,12 @@ def exam_filesystem(paths, linux=False):
     if linux:
         if paths:
             raise ValueError("no host grants in Linux examinations")
-        return fs + ',"_linux"="write"}}'
+        fs += ',"_linux"="write"}'
+        if sys.platform == "linux":
+            # Bubblewrap re-executes the pinned CLI inside the sandbox. Grant only
+            # that file, never its parent, the user's home, or the credential store.
+            fs += "," + json.dumps(str(Path(codex_bin()).resolve(strict=True))) + '="read"'
+        return fs + "}"
     return fs + '},' + ",".join(json.dumps(str(path)) + '="read"' for path in paths) + '}'
 
 
@@ -123,7 +128,12 @@ def linux_sandbox(work, command):
 
 
 def cli_env():
-    return {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "CODEX_HOME") if k in os.environ}
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "CODEX_HOME") if k in os.environ}
+    # Opt in on Linux only. This is the examiner's transport, not a shell grant.
+    # Child tools still inherit no environment and cannot access the network.
+    if sys.platform == "linux" and os.environ.get("N7_CODEX_HTTPS_PROXY"):
+        env["HTTPS_PROXY"] = os.environ["N7_CODEX_HTTPS_PROXY"]
+    return env
 
 
 def candidate(work, slot, prompt, paths, route, vision=False, budget=None):

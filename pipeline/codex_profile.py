@@ -55,6 +55,7 @@ QUALIFIED = {
         "publicKeys": {"chenzhuohou1-byte": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICIHb1kA+CZEPLCKtM9lQqYxAetwysCTvrDeItUSqhgI chenzhuohou1-byte ALE Linux 1222"},
         "runtimes": {
             "linux-amd64-godot472-v1": "b481065208c4c8aaf2062c250e5908612635e5b6e526bc35962573ba40bdebbc",
+            "linux-amd64-gis-v1": "d237f8de59a7b66d03c4599b3f0abedd0e57df486885f33245259178aadb16e2",
             "linux-amd64-web-v1": "4df428378e72866eea733fdeaf2000df70f2dc46d8bd9dd4ac2c8b8416dd2f07",
         },
     },

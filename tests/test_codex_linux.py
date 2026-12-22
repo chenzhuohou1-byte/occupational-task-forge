@@ -192,6 +192,45 @@ class LinuxRuntime(unittest.TestCase):
             with patch.dict(spec, {"dockerPlatform":"linux/amd64"}):
                 self.assertIsNone(profile.registration(tag))
 
+    def test_native_cli_reexec_is_file_only_and_transport_opt_in(self):
+        exe = self.root / 'cli with spaces'
+        exe.write_bytes(b"synthetic")
+        exe.chmod(0o700)
+        proxy = "http://127.0.0.1:9999"
+        with patch.dict(os.environ, {"N7_CODEX_BIN": str(exe), "OPENAI_API_KEY": "hidden",
+                                     "HTTPS_PROXY": "do-not-inherit"}, clear=True):
+            with patch.object(sys, "platform", "linux"):
+                fs = runner.exam_filesystem([], linux=True)
+                self.assertIn(json.dumps(str(exe)) + '="read"', fs)
+                self.assertNotIn(json.dumps(str(exe.parent)), fs)
+                self.assertIn('":slash_tmp"="deny"', fs)
+                self.assertNotIn("HTTPS_PROXY", runner.cli_env())
+                os.environ["N7_CODEX_HTTPS_PROXY"] = proxy
+                self.assertEqual(runner.cli_env(), {"HTTPS_PROXY": proxy})
+                self.assertNotIn(proxy, str(linux.docker_command(self.spec, self.work, "test", 1)))
+                with self.assertRaises(ValueError):
+                    runner.exam_filesystem([self.root], linux=True)
+            with patch.object(sys, "platform", "darwin"):
+                self.assertNotIn(str(exe), runner.exam_filesystem([], linux=True))
+                self.assertNotIn("HTTPS_PROXY", runner.cli_env())
+
+    def test_native_gis_registration_is_bound_to_host_cli_and_resources(self):
+        tag = "linux-amd64-gis-v1"
+        spec = codex_runtime.require(tag)
+        self.assertEqual(profile.registration(tag)["ruler"], linux.PROFILE)
+        actual = profile.budget(False, tag)["linux"]
+        self.assertEqual(actual["platform"], "linux-x86_64")
+        self.assertEqual(actual["dockerPlatform"], "linux/amd64")
+        self.assertEqual((actual["cpus"], actual["memoryMiB"]), (4, 15259))
+        self.assertEqual(actual["suite"], "gis")
+        for change in ({"cpus": 2}, {"memoryMiB": 15258}, {"platform": "darwin-arm64"},
+                       {"cliSHA256": "1"*64}, {"imageID": "sha256:" + "a"*64}):
+            with self.subTest(change=change), patch.dict(spec, change):
+                self.assertIsNone(profile.registration(tag))
+        with patch.object(codex_runtime, "host_tag", return_value="darwin-arm64"), \
+                self.assertRaisesRegex(ValueError, "requires linux-x86_64"):
+            runner.check_host(spec)
+
     def test_operator_lock_cannot_overlap(self):
         with patch.object(Path, "home", return_value=self.root), linux.operator_lock():
             with self.assertRaisesRegex(RuntimeError, "another Linux"):
