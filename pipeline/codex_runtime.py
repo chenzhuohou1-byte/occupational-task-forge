@@ -10,6 +10,8 @@ import platform
 import sys
 from pathlib import Path
 
+from . import codex_linux
+
 _ROOT = Path(__file__).resolve().parents[1]
 _PATH = _ROOT / "runtime" / "codex_runtimes.json"
 _DATA = json.loads(_PATH.read_text(encoding="utf-8"))
@@ -20,7 +22,7 @@ RUNTIMES = _DATA["runtimes"]
 
 
 def host_tag():
-    """当前考机的平台标签；目前 Codex 只登记 darwin-arm64。"""
+    """当前考机的平台标签；不把宿主、Docker 服务端和镜像的平台混用。"""
     machine = "arm64" if platform.machine() == "arm64" else platform.machine()
     return "%s-%s" % (sys.platform, machine)
 
@@ -46,7 +48,7 @@ def require(tag):
 
 
 def codex_ok(tag):
-    """该 runtime 是否有 Codex 的 macOS 考生环境。"""
+    """该 runtime 是否可由 Codex 调用。正式成绩还须通过相应档位的资格核验。"""
     spec = get(tag)
     return bool(spec and spec.get("codex"))
 
@@ -84,6 +86,13 @@ def _validate():
         if not isinstance(spec.get("platform"), str) or not spec["platform"]:
             errors.append("%s 缺 platform" % tag)
         if spec.get("codex"):
+            if spec.get("backend") is not None:
+                # A task card can select only a tag. Never take executable paths or Docker
+                # settings from the card, or silently treat unknown backends as the Mac one.
+                codex_linux.validate(spec)
+                if not isinstance(spec.get("prompt"), str) or not spec["prompt"]:
+                    errors.append("%s 缺 prompt" % tag)
+                continue
             for key in ("python", "version", "venv", "prompt"):
                 if not isinstance(spec.get(key), str) or not spec[key]:
                     errors.append("%s 缺 %s" % (tag, key))

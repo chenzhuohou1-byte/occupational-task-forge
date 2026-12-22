@@ -18,8 +18,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
-from pipeline import codex_profile as profile, frontier, codex_runtime, harness
+from pipeline import codex_profile as profile, frontier, codex_linux, codex_runtime, harness
 from pipeline.tasks import load_task
 
 
@@ -55,6 +56,9 @@ def tree_hash(path, task=False):
 
 def runtime(work, spec):
     """按 runtime 注册项准备考生解释器、venv 和探针，返回沙箱只读放行目录。"""
+    if codex_linux.enabled(spec):
+        codex_linux.prepare(work)
+        return []
     python = Path(spec["python"]).expanduser()
     version = spec["version"]
     if subprocess.check_output([str(python), "-IS", "--version"], text=True).strip() != "Python " + version:
@@ -94,12 +98,40 @@ def codex_bin():
     return binary
 
 
+def codex_hash():
+    with open(codex_bin(), "rb") as stream:
+        h = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024*1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def exam_filesystem(paths, linux=False):
+    fs = ('{":root"="deny",":minimal"="read",":slash_tmp"="deny",'
+          '":workspace_roots"={"."="read","output"="write","_scratch"="write"')
+    if linux:
+        if paths:
+            raise ValueError("no host grants in Linux examinations")
+        return fs + ',"_linux"="write"}}'
+    return fs + '},' + ",".join(json.dumps(str(path)) + '="read"' for path in paths) + '}'
+
+
+def linux_sandbox(work, command):
+    return [codex_bin(), "sandbox", "-C", str(work), "-P", "exam",
+            "-c", "permissions.exam.filesystem=" + exam_filesystem([], linux=True),
+            "-c", "permissions.exam.network.enabled=false", "--", *command]
+
+
+def cli_env():
+    return {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "CODEX_HOME") if k in os.environ}
+
+
 def candidate(work, slot, prompt, paths, route, vision=False, budget=None):
     budget = budget or profile.budget(vision)
     scratch = json.dumps(str(work / "_scratch"), ensure_ascii=False)
-    fs = ('{":root"="deny",":minimal"="read",":slash_tmp"="deny",'
-          '":workspace_roots"={"."="read","output"="write","_scratch"="write"},'
-          + ",".join(json.dumps(str(path)) + '="read"' for path in paths) + '}')
+    spec = codex_runtime.require(budget["runtime"])
+    linux = codex_linux.enabled(spec)
+    fs = exam_filesystem(paths, linux)
     cmd = [codex_bin(), "exec", "--ignore-user-config", "--ignore-rules",
            "--skip-git-repo-check", "--json", "-C", str(work), "--model", route.model,
            "-c", 'model_reasoning_effort=' + json.dumps(route.effort), "-c", 'approval_policy="never"',
@@ -115,13 +147,19 @@ def candidate(work, slot, prompt, paths, route, vision=False, budget=None):
     for feature in ("apps", "plugins", "hooks", "computer_use", "browser_use", "in_app_browser",
                     "multi_agent", "image_generation", "memories", "shell_snapshot"):
         cmd.extend(["--disable", feature])
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "CODEX_HOME") if k in os.environ}
+    env = cli_env()
     before = {p.name for p in _rollouts()} if vision else set()
     with (slot / "events.jsonl").open("w") as events, (slot / "cli.log").open("w") as log:
         proc = subprocess.Popen(cmd + ["-"], stdin=subprocess.PIPE, stdout=events, stderr=log,
                                 cwd=work, env=env, text=True, start_new_session=True)
         try:
-            proc.communicate(prompt, timeout=budget["wallSeconds"])
+            if linux:
+                deadline = time.monotonic() + budget["wallSeconds"]
+                proc.stdin.write(prompt)
+                proc.stdin.close()
+                codex_linux.serve(proc, spec, work, slot / "linux.jsonl", deadline)
+            else:
+                proc.communicate(prompt, timeout=budget["wallSeconds"])
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -324,9 +362,23 @@ class JudgeUnavailable(ValueError):
     """The archive is readable, but the scorer did not produce a valid result."""
 
 
+def submission(task, slot):
+    """Bind the ungraded archive before an external judge can defer a result."""
+    tag = codex_runtime.task_tag(task.card)
+    spec = codex_runtime.require(tag)
+    row = {"thread": completed_thread(slot, tag), "outputSHA256": tree_hash(slot / "output")}
+    if codex_linux.enabled(spec):
+        row["linux"] = codex_linux.receipt(slot, spec)
+    return row
+
+
 def judge(task, slot):
-    output_hash = tree_hash(slot / "output")
-    thread = completed_thread(slot, codex_runtime.task_tag(task.card))
+    row = submission(task, slot)
+    if "linux" in row:
+        frozen = slot / "submission.json"
+        if (frozen.is_symlink() or not frozen.is_file()
+                or json.loads(frozen.read_text()) != row):
+            raise ValueError("submission differs from first archive: %s" % slot.name)
     # Some scorers execute the submitted program. Keep the original answer immutable on replay.
     with tempfile.TemporaryDirectory(prefix="ale_codex_judge_") as tmp:
         shutil.copytree(slot / "output", Path(tmp) / "output")
@@ -338,8 +390,7 @@ def judge(task, slot):
     if (judged.fault or type(raw.get("passed")) is not bool or
             type(raw.get("score")) not in (int, float) or not 0 <= raw["score"] <= 1):
         raise JudgeUnavailable(judged.fault or "invalid scorer response")
-    return {"thread": thread, "outputSHA256": output_hash,
-            "score": raw["score"], "passed": raw["passed"]}
+    return {**row, "score": raw["score"], "passed": raw["passed"]}
 
 
 def exam_prompt(task, vision=None, spec=None):
@@ -352,6 +403,13 @@ def exam_prompt(task, vision=None, spec=None):
     head = ("独立完成任务，读取 input/，把成果写入 output/，临时文件写入 _scratch/。"
             "开始前执行 software/check-runtime 验证环境；如果失败，报告错误并结束本轮。"
             "使用 software/python3（" + spec["prompt"] + "）。\n")
+    if codex_linux.enabled(spec):
+        head = ("独立完成任务。先执行 software/check-runtime 验证环境，失败则停止。"
+                "必须用 software/linux <<'SH'\n…多行 shell 脚本…\nSH\n"
+                "在 Linux x86 容器里运行命令或程序（" + spec["prompt"] + "）。"
+                "每次新容器从 /work 启动，共享只读 input/ 和 software/、可写 output/ 和 _scratch/。"
+                "无外网，临时目录和进程不跨命令保留。脚本最长 300 秒，输出最多 256 KiB。"
+                "请将最终成果写入 output/，其他文件放 _scratch/。\n")
     if not vision:
         return head + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
     # 看图题：同一个前沿档，预算多一个内置 view_image。它只有 path，没有 crop，也不缩长边；
@@ -360,6 +418,8 @@ def exam_prompt(task, vision=None, spec=None):
             "原图按原尺寸直传，不缩长边，也没有 crop 参数）。需要裁剪或放大时，先用 "
             "software/python3 + Pillow 把局部写到 _scratch/，再对裁好的文件调用 view_image。"
             "算术与像素处理一律用 software/python3。\n")
+    if codex_linux.enabled(spec):
+        swap = swap.replace("software/python3", "software/linux 内的 python3")
     return head + swap + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
 
 
@@ -385,10 +445,12 @@ def run_slot(task, slot, prompt, route, vision=None):
         archived = slot / "output.partial"
         shutil.copytree(work / "output", archived)
         archived.rename(slot / "output")
+    if codex_linux.enabled(spec):
+        save(slot / "submission.json", submission(task, slot))
     row = judge(task, slot)
     save(slot / "result.json", row)
     if route == frontier.ROUTES[frontier.LEGACY_CODEX]:
-        save(slot / "profile.json", {"profile": profile.PROFILE, "toolset": profile.TOOLSET,
+        save(slot / "profile.json", {"profile": profile.runtime_profile(tag), "toolset": profile.TOOLSET,
                                      "budget": budget, "runtime": tag, "vision": vision})
     return row
 
@@ -402,7 +464,9 @@ def campaign_identity(name, vision=False, tag=codex_runtime.DEFAULT):
     fields = dict(model=route.model, toolset=profile.TOOLSET, cliVersion=route.cli,
                   budget={**profile.budget(vision, tag), "reasoningEffort": route.effort})
     if name == frontier.LEGACY_CODEX:
-        return dict(fields, profile=profile.PROFILE)
+        return dict(fields, profile=profile.runtime_profile(tag))
+    if codex_linux.enabled(codex_runtime.get(tag)):
+        raise ValueError("Linux runtime requires a pinned Codex profile")
     # CLI turn events do not attest to the backend. Never issue a v3 signature.
     return dict(fields, profile=name, pilot=True, responseModel=None)
 
@@ -429,6 +493,11 @@ def replay(task, folder, name=frontier.LEGACY_CODEX, *, defer_judge=()):
         if slot.is_symlink() or not slot.is_dir():
             raise ValueError("invalid round directory")
         result = slot / "result.json"
+        if not result.exists() and codex_linux.enabled(spec) and (slot / "fault.json").is_file():
+            fault = json.loads((slot / "fault.json").read_text())
+            if not fault.get("judgeUnavailable"):
+                faults.append(slot.name)
+                continue
         if not result.exists() and not (slot / "output").is_dir():
             faults.append(slot.name)
             continue
@@ -484,6 +553,8 @@ def check_host(spec=None, version=profile.CLI_VERSION):
     if spec.get("platform") != host:
         raise ValueError("runtime requires %s, this host is %s"
                          % (spec.get("platform"), host))
+    if codex_linux.enabled(spec) and "cliSHA256" in spec and codex_hash() != spec["cliSHA256"]:
+        raise ValueError("Linux host CLI binary does not match its approved digest")
     actual = subprocess.check_output([codex_bin(), "--version"], text=True, timeout=15).strip()
     if actual != version:
         raise ValueError("requires %s; found %s" % (version, actual))
@@ -500,6 +571,8 @@ def check_runtime(tag):
 
 
 def check_dependencies(spec):
+    if codex_linux.enabled(spec):
+        return codex_linux.smoke(spec, sandbox=linux_sandbox)
     with tempfile.TemporaryDirectory(prefix="ale_codex_runtime_") as tmp:
         work = Path(tmp)
         (work / "software").mkdir()
@@ -510,10 +583,10 @@ def check_dependencies(spec):
 
 def check_setup(public_key, runtime_tag=None):
     tag = runtime_tag or codex_runtime.DEFAULT
-    keys = profile.QUALIFIED[profile.PROFILE]["publicKeys"]
+    keys = (profile.registration(tag) or {}).get("publicKeys", {})
     supplied = public_key.read_text().split()
     if len(supplied) < 2 or not any(supplied[:2] == key.split()[:2] for key in keys.values()):
-        raise ValueError("public key is not registered for " + profile.PROFILE)
+        raise ValueError("public key is not registered for " + profile.runtime_profile(tag))
     check_runtime(tag)
     print("Registered key and CLI verified for runtime %s." % tag)
 
@@ -552,6 +625,51 @@ def probe_vision(public_key):
           % (seen["images"], seen["routes"]))
 
 
+def check_login(tag):
+    """Read the selected CLI's local login status. Do not emit CLI output or account data."""
+    spec = codex_runtime.require(tag)
+    if not codex_linux.enabled(spec) or not spec.get("codex"):
+        raise ValueError("a registered Linux runtime is required")
+    check_host(spec)
+    # Match candidate()'s login environment, including its refusal to inherit API keys.
+    status = subprocess.run([codex_bin(), "login", "status"], env=cli_env(),
+                            capture_output=True, timeout=20)
+    if status.returncode:
+        raise ValueError("CLI login unavailable for Linux examination")
+    print("Pinned CLI and local login verified. No model call.")
+
+
+def probe_linux(tag, folder):
+    """One explicitly requested, non-gradable CLI trial over synthetic data only."""
+    spec = codex_runtime.require(tag)
+    check_login(tag)
+    check = check_dependencies(spec)
+    folder.mkdir(parents=True, mode=0o700, exist_ok=False)
+    save(folder / "linux-check.json", check)
+    fields = campaign_identity(frontier.LEGACY_CODEX, tag=tag)
+    save(folder / "probe.json", dict(fields, pilot=True, notForGrading=True, synthetic=True))
+    with tempfile.TemporaryDirectory(prefix="ale_linux_probe_") as tmp:
+        work = Path(tmp).resolve()
+        for d in codex_linux.DIRECTORIES:
+            (work / d).mkdir()
+        token = secrets.token_hex(20)
+        (work / "input/nonce").write_text(token)
+        paths = runtime(work, spec)
+        prompt = ("这是一次合成工具检查。只顺序运行以下两条命令，先检查环境，再在 Linux 容器里转换一行文本。"
+                  "环境检查失败则停止。不要调用其他工具。完成后只答 OK。\n"
+                  "software/check-runtime\n"
+                  "software/linux <<'SH'\ntr 'a-f' 'A-F' <input/nonce >output/answer\nSH\n")
+        thread = candidate(work, folder, prompt, paths, frontier.ROUTES[frontier.LEGACY_CODEX],
+                           budget=fields["budget"])
+        answer = work / "output/answer"
+        if (answer.is_symlink() or not answer.is_file() or answer.stat().st_size > 128
+                or answer.read_text().strip() != token.upper()):
+            raise ValueError("Linux sandbox round-trip failed")
+        save(folder / "result.json", dict(thread=thread, synthetic=True, notForGrading=True,
+             linux=codex_linux.receipt(folder, spec), outputSHA256=tree_hash(work / "output")))
+        print("Synthetic Linux tool round-trip verified. Not for grading.")
+
+
 def main():
     from pipeline.config import _load_dotenv
     _load_dotenv()
@@ -571,14 +689,34 @@ def main():
                         help="run one view_image round-trip to qualify the vision budget")
     action.add_argument("--replay", action="store_true")
     action.add_argument("--resume", action="store_true")
+    action.add_argument("--check-login", metavar="TAG", help="verify pinned Linux CLI login, no model call")
+    action.add_argument("--probe-linux", metavar="TAG", help="buy one synthetic Linux tool trial, never a task")
+    p.add_argument("--probe-out", type=Path, help="new directory for synthetic Linux probe evidence")
+    p.add_argument("--setup-runtime", help="runtime tag for --check-setup")
     p.add_argument("--sign-key", type=Path, help="sign the offline-replayed report using a registered operator SSH key")
     args = p.parse_args()
     if args.profile != frontier.LEGACY_CODEX and (args.sign_key or args.check_setup or args.probe_vision):
         p.error("pilot profiles cannot use v3 signing/registration")
+    if args.probe_out and not args.probe_linux:
+        p.error("--probe-out requires --probe-linux")
+    if args.check_login or args.probe_linux:
+        if (args.task or args.campaign or args.sign_key or args.setup_runtime or args.vision_pilot
+                or args.profile != frontier.LEGACY_CODEX):
+            p.error("Linux check and probe do not take any task, signing key or alternative route")
+        if args.check_login:
+            check_login(args.check_login)
+        else:
+            if not args.probe_out:
+                p.error("--probe-linux requires --probe-out")
+            with codex_linux.operator_lock():
+                probe_linux(args.probe_linux, args.probe_out.resolve())
+        return 0
+    if args.setup_runtime is not None and not args.check_setup:
+        p.error("--setup-runtime requires --check-setup")
     if args.check_setup:
         if args.task or args.campaign or args.sign_key:
             p.error("--check-setup takes only a public key")
-        check_setup(args.check_setup)
+        check_setup(args.check_setup, args.setup_runtime)
         return 0
     if args.check_runtime:
         if args.task or args.campaign or args.sign_key:
@@ -601,6 +739,10 @@ def main():
         folder.mkdir(parents=True, exist_ok=False)
     with (folder / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        spec = codex_runtime.get(codex_runtime.task_tag(task.card))
+        if codex_linux.enabled(spec) and not args.replay:
+            with codex_linux.operator_lock():
+                return campaign(task, folder, args)
         return campaign(task, folder, args)
 
 
@@ -609,6 +751,13 @@ def campaign(task, folder, args):
     spec = codex_runtime.require(tag)
     if not spec.get("codex"):
         raise ValueError("runtime %s 不支持 Codex：%s" % (tag, spec.get("reason", "")))
+    linux = codex_linux.enabled(spec)
+    if linux:
+        declared = task.card["evaluation"].get("codexProfile")
+        if declared != codex_linux.PROFILE or args.profile != frontier.LEGACY_CODEX:
+            raise ValueError("Linux task requires the separate Linux profile and pinned CLI route")
+        if (not args.replay or args.sign_key) and not profile.registration(tag):
+            raise ValueError("Linux runtime and operator keys not qualified for measurement")
     route = frontier.ROUTES[args.profile]
     if args.policy != 'fixed' and args.runs != 10:
         raise ValueError("reject4 requires a ten-trial campaign")
@@ -616,13 +765,16 @@ def campaign(task, folder, args):
     if args.profile != frontier.LEGACY_CODEX and args.sign_key:
         raise ValueError("pilot profiles cannot use v3 signing")
     if not args.replay:
-        if args.runs < 1:
-            raise ValueError("positive number of trials required")
+        if args.runs < 1 or (linux and args.runs > 10):
+            raise ValueError("positive number of trials required (at most 10 for Linux)")
         if vision != bool(getattr(args, "vision_pilot", False)):
             raise ValueError("vision tasks require explicit --vision-pilot; omit it on text tasks")
         if vision and args.profile != frontier.LEGACY_CODEX:
             raise ValueError("vision pilot only available on codex-gpt62-sol")
-        check_host(spec, route.cli)
+        if linux:
+            check_login(tag)
+        else:
+            check_host(spec, route.cli)
     if not (args.replay or args.resume):
         header = dict(**campaign_identity(args.profile, vision, tag), taskId=task.task_id,
                       measuredAt=datetime.now(timezone.utc).isoformat(), requested=args.runs,
@@ -641,15 +793,17 @@ def campaign(task, folder, args):
         prompt = (folder / "prompt.txt").read_text()
         if (report["entry"].get("screenPolicy", "fixed") != args.policy
                 or (report["_runsRequested"] != args.runs
-                    and (vision or args.profile != frontier.LEGACY_CODEX or args.policy != "fixed"
+                    and (vision or linux or args.profile != frontier.LEGACY_CODEX or args.policy != "fixed"
                          or os.getenv("N7_PROFILE")))):
             raise ValueError("resume must keep original Codex policy and trial budget")
         # A damaged vision record or abandoned slot is a review point, never a reason to buy a new turn.
-        if vision and report["_faults"]:
+        if (vision or linux) and report["_faults"]:
             save(folder / "report.json", report)
             return 1
         if not report.get("_pendingJudge") and report["_partial"] and not report.get("_screen"):
-            check_dependencies(spec)
+            checked = check_dependencies(spec)
+            if linux:
+                save(folder / "linux-check.json", checked)
             save(folder / "report.json", report)
             rows = report["entry"]["rounds"][:]
             offset = max((int(p.name.split("-")[1]) for p in folder.glob("round-*")), default=0)
@@ -664,21 +818,24 @@ def campaign(task, folder, args):
                         raise ValueError("missing view_image.json")
                     rows.append(row)
                 except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    save(slot / "fault.json", {"reason": str(exc)})
+                    fault = {"reason": str(exc)}
+                    if linux:
+                        fault["judgeUnavailable"] = isinstance(exc, JudgeUnavailable)
+                    save(slot / "fault.json", fault)
                     if isinstance(exc, JudgeUnavailable):
                         defer_judge = (slot.name,)
                     break
             report = replay(task, folder, args.profile, defer_judge=defer_judge)
     decision = report.get("_screen")
     if args.sign_key:
-        if report["_partial"] or (vision and report["_faults"]):
+        if report["_partial"] or ((vision or linux) and report["_faults"]) or (linux and report["_runsRequested"] != 10):
             save(folder / "report.json", report)
             raise ValueError("cannot sign an incomplete campaign")
         result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(args.sign_key), "-n", "ale-n7"],
                                 input=profile.signable(report["entry"]), capture_output=True, check=True)
         report["entry"]["signature"] = result.stdout.decode()
         if not profile.verified_ruler(report["entry"]):
-            raise ValueError("signing key is not registered for " + profile.PROFILE)
+            raise ValueError("signing key is not registered for " + profile.runtime_profile(tag))
         save(folder / "signature.json", report["entry"]["signature"])
     elif (folder / "signature.json").is_file():
         report["entry"]["signature"] = json.loads((folder / "signature.json").read_text())

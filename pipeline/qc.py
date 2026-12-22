@@ -758,18 +758,19 @@ def _frontier_run(md, cur_ver, task=None):
     runtime = codex_runtime.task_tag(task.card) if task else codex_runtime.DEFAULT
     reg = codex_runtime.get(runtime)
     codex_ok = bool(reg and reg.get("codex"))
+    wanted_profile = codex_profile.runtime_profile(runtime)
     trials = [] if not codex_ok else [
         e for e in md if task and not codex_profile.is_legacy(e)
-        and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE,
+        and codex_profile.valid_entry(e, task.task_id, cur_ver, wanted_profile,
                                       vision=need_vision, runtime=runtime)]
     # 看图题只有文本预算的 Codex 测量时不能直接判「未测」：按 §6.3 仍给级、降推定并提示重测。
     fallback = [] if (not need_vision or not codex_ok) else [
         e for e in md if task and not codex_profile.is_legacy(e)
-        and codex_profile.valid_entry(e, task.task_id, cur_ver, codex_profile.PROFILE,
+        and codex_profile.valid_entry(e, task.task_id, cur_ver, wanted_profile,
                                       vision=False, runtime=runtime)]
     best = max(trials or fallback, key=lambda e: (e["nRuns"] >= FRONT_MIN_RUNS, e["measuredAt"]), default=None)
     declared = (task.card.get("evaluation") or {}).get("codexProfile") if task else None
-    compatible = declared is None or codex_profile.canonical(declared) == codex_profile.PROFILE
+    compatible = declared is None or codex_profile.canonical(declared) == wanted_profile
     pilot = None
     if compatible and codex_profile.QUALIFIED and trials:
         from n7_codex import tree_hash
@@ -836,7 +837,7 @@ def _vision_hedge(need_vision, entries):
         return []
     # Codex 是否看图看预算 + 逐轮送达证据；网关看图考法与自带看图能力的其他外部 agent 不报。
     bad = [n for n, e in entries if e and not (
-        (codex_profile.profile_of(e) == codex_profile.PROFILE and codex_profile.has_vision(e))
+        (codex_profile.profile_of(e) and codex_profile.has_vision(e))
         or str(e.get("toolset")) == VISION_TOOLSET
         or _is_external(e))]
     return (["%s 没有看图证据（任务卡 visionRequired=true），失分可能来自看不见图，需用看图工具重测"

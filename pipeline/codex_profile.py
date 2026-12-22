@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 
-from . import codex_runtime
+from . import codex_linux, codex_runtime
 
 MODEL = "gpt-6.2-sol"
 TOOLSET = "external:codex-cli"
@@ -32,6 +32,7 @@ VISION_ROUTES = ("view_image", "code_mode")
 LEGACY_VISION_PROFILE = "codex-macos-sci-vision-v1"
 LEGACY_VISION_TOOLSET = "external:codex-cli-vision"
 PROFILES = {
+    codex_linux.PROFILE: {"toolset": TOOLSET},
     PROFILE: {"toolset": TOOLSET},
     LEGACY_VISION_PROFILE: {"toolset": LEGACY_VISION_TOOLSET},
 }
@@ -46,7 +47,18 @@ _PUBLIC_KEYS = {
     "Nora-ann": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIXUekbnV27+FD9ZGDWBsu3JMCpOqNSJSPd9V212O6LB ale-n7-codex",
     "BenZaiLIU": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnm+fiAUIvEsJjI8JmAnWfFWQsNbUA2AinzZfA5lmYg BenZaiLIU",
 }
-QUALIFIED = {PROFILE: {"ruler": "frontier-v3", "publicKeys": _PUBLIC_KEYS}}
+QUALIFIED = {
+    PROFILE: {"ruler": "frontier-v3", "publicKeys": _PUBLIC_KEYS},
+    # Separate operator, approved image + resource digests and ruler. Never inherit Mac signers.
+    codex_linux.PROFILE: {
+        "ruler": codex_linux.PROFILE,
+        "publicKeys": {"chenzhuohou1-byte": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICIHb1kA+CZEPLCKtM9lQqYxAetwysCTvrDeItUSqhgI chenzhuohou1-byte ALE Linux 1222"},
+        "runtimes": {
+            "linux-amd64-godot472-v1": "b481065208c4c8aaf2062c250e5908612635e5b6e526bc35962573ba40bdebbc",
+            "linux-amd64-web-v1": "4df428378e72866eea733fdeaf2000df70f2dc46d8bd9dd4ac2c8b8416dd2f07",
+        },
+    },
+}
 # 看图预算暂不登记进 QUALIFIED：签名可验，但只标试测，qc 会降推定；等锚点对齐/契约准入
 # 后再决定是否转正。旧 `codex-macos-sci-vision-v1` 别名只用于回放既有 campaign。
 VISION_RULER = "codex-frontier-vision-pilot"
@@ -60,7 +72,29 @@ def digest(value):
 def budget(vision=False, runtime=None):
     """同一前沿档的考试条件：文本题原预算，看图题多一条 view_image；runtime 按任务卡选。"""
     base = VISION_BUDGET if vision else BUDGET
-    return {**base, "runtime": codex_runtime.DEFAULT if runtime is None else runtime}
+    tag = codex_runtime.DEFAULT if runtime is None else runtime
+    result = {**base, "runtime": tag}
+    spec = codex_runtime.get(tag)
+    if codex_linux.enabled(spec):
+        result["linux"] = codex_linux.identity(spec)
+    return result
+
+
+def runtime_profile(tag):
+    return codex_linux.PROFILE if codex_linux.enabled(codex_runtime.get(tag)) else PROFILE
+
+
+def registration(tag):
+    # Linux approval pins the exact runtime spec separately from the operator's key.
+    name = runtime_profile(tag)
+    reg = QUALIFIED.get(name)
+    if name == codex_linux.PROFILE:
+        identity = codex_linux.identity(codex_runtime.require(tag))
+        if (not reg or not reg.get("publicKeys") or not reg.get("ruler")
+                or reg["ruler"] == QUALIFIED.get(PROFILE, {}).get("ruler")
+                or reg.get("runtimes", {}).get(tag) != identity["runtimeSHA256"]):
+            return None
+    return reg
 
 
 def canonical(name):
@@ -126,7 +160,7 @@ def matches(entry, task_id, version, wanted=None, vision=None, runtime=None):
         return False
     tag = runtime if runtime is not None else declared_budget.get("runtime", codex_runtime.DEFAULT)
     spec = codex_runtime.get(tag)
-    if spec is None or not spec.get("codex"):
+    if spec is None or not spec.get("codex") or found != runtime_profile(tag):
         return False
     spec = PROFILES[declared]
     return (entry.get("model") == MODEL and entry.get("toolset") == spec["toolset"]
@@ -159,6 +193,8 @@ def valid_rounds(entry, need_vision=False):
             return False
         if need_vision and not _row_vision_ok(row):
             return False
+        if profile_of(entry) == codex_linux.PROFILE and not codex_linux.valid_receipt(row.get("linux")):
+            return False
         threads.add(thread)
     return (bool(re.fullmatch("[0-9a-f]{64}", str(entry.get("taskSHA256", ""))))
             and entry.get("fullPassRate") == round(sum(r["passed"] for r in rows) / len(rows), 4)
@@ -170,13 +206,22 @@ def signable(entry):
 
 
 def verified_ruler(entry):
-    registration = QUALIFIED.get(profile_of(entry) or "")
-    if not registration or not isinstance(entry.get("signature"), str):
+    declared_budget = entry.get("budget")
+    if not isinstance(declared_budget, dict):
+        return None
+    tag = declared_budget.get("runtime", codex_runtime.DEFAULT)
+    if profile_of(entry) != runtime_profile(tag):
+        return None
+    if profile_of(entry) == codex_linux.PROFILE and not valid_entry(
+            entry, entry.get("taskId"), entry.get("scorerVersion"), codex_linux.PROFILE):
+        return None
+    reg = registration(tag)
+    if not reg or not isinstance(entry.get("signature"), str):
         return None
     with tempfile.TemporaryDirectory(prefix="n7_verify_") as tmp:
         allowed, signature = Path(tmp) / "allowed", Path(tmp) / "signature"
         allowed.write_text("".join("n7-codex " + key + "\n"
-                                   for key in registration["publicKeys"].values()))
+                                   for key in reg["publicKeys"].values()))
         signature.write_text(entry["signature"])
         try:
             result = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed),
@@ -186,4 +231,4 @@ def verified_ruler(entry):
             return None
     if result.returncode != 0:
         return None
-    return VISION_RULER if has_vision(entry) else registration["ruler"]
+    return VISION_RULER if has_vision(entry) else reg["ruler"]
