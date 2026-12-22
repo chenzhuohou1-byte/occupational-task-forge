@@ -239,6 +239,19 @@ def _reply(qfd, name, payload):
         f.write(payload)
 
 
+def _early_script_timeout(call):
+    """An inner timeout can exit 124 long before Docker's timeout fires.
+
+    The monotonic interval includes container startup and teardown. Only
+    accept unambiguous cases, leaving a second of margin for clock skew.
+    """
+    seconds = call.get("limitSeconds")
+    elapsed = call.get("elapsedMs")
+    return (call.get("kind") == "run" and call.get("exit") == 124
+            and type(seconds) is int and 1 < seconds <= MAX_SECONDS
+            and type(elapsed) is int and 0 <= elapsed < (seconds - 1) * 1000)
+
+
 def serve(child, spec, work, journal, deadline):
     """Broker only the fixed container operation until CLI exit or budget expiry."""
     seen = set()
@@ -275,10 +288,12 @@ def serve(child, spec, work, journal, deadline):
                     record = dict(kind=mode.decode(), exit=code, elapsedMs=round(1000*(time.monotonic()-start)),
                                   scriptSHA256=hashlib.sha256(script).hexdigest(),
                                   replySHA256=hashlib.sha256(reply).hexdigest())
+                    if code == 124:
+                        record["limitSeconds"] = seconds
                     audit.write(json.dumps(record) + "\n")
                     audit.flush()
                     calls.append(record)
-                    if code == 124:
+                    if code == 124 and not _early_script_timeout(record):
                         raise RuntimeError("Linux command timeout, stopping measurement")
                     if probe:
                         if code:
@@ -328,7 +343,8 @@ def receipt(slot, spec):
         raise ValueError("missing successful Linux runtime probe")
     for call in calls:
         if (call.get("kind") not in ("probe", "run") or type(call.get("exit")) is not int
-                or call["exit"] in (124, 125, 137) or (call["kind"] == "probe" and call["exit"] != 0)
+                or call["exit"] in (125, 137) or (call["kind"] == "probe" and call["exit"] != 0)
+                or (call["exit"] == 124 and not _early_script_timeout(call))
                 or type(call.get("elapsedMs")) is not int or call["elapsedMs"] < 0
                 or not all(re.fullmatch("[0-9a-f]{64}", str(call.get(k, "")))
                            for k in ("scriptSHA256", "replySHA256"))):
