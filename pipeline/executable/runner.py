@@ -135,9 +135,11 @@ def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None
     # ---- 聚合 ----
     booleans = [c["passed"] for c in checks] + [c.passed for c in case_results]
     deploy_ok = any(c["name"] == "deploys_on_real_engine" and c["passed"] for c in checks)
-    # 文件存在/能装载只是前置条件，不能给空结果程序白送分。
+    # 文件、部署和自报一致性只作通过门槛；自报失败与实际失败一致不能赚取结果分，
+    # 自报缺失或不一致也不能改变引擎实算的部分分。范式专属静态检查仍按原语义计分。
     scored_checks = [c["passed"] for c in checks
-                     if c["name"] not in ("deliverables_present", "deploys_on_real_engine")]
+                     if c["name"] not in ("deliverables_present", "deploys_on_real_engine",
+                                          "self_report_matches_engine")]
     case_scores = [float(c.detail.get("score", float(c.passed))) for c in case_results]
     scores = [float(x) for x in scored_checks] + case_scores
     score = 0.0 if not deploy_ok else sum(scores) / max(1, len(scores))

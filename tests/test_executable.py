@@ -355,6 +355,59 @@ def test_fault_and_empty_cases():
     print('✓ 非零退出/fault 透传、空 cases 拒绝、门槛不白送分、自报格式错误正常判负')
 
 
+def test_self_report_gate_does_not_change_scores():
+    """如实自报失败不送分；谎报仍否决通过，但不改变实算部分分。"""
+    import json
+    from unittest.mock import patch
+    from pipeline.executable.engines.base import DeployResult, CaseResult
+
+    class Adapter:
+        def __init__(self, scores): self.scores = scores
+        def probe(self): return {}
+        def deploy(self, *args): return DeployResult(True, handle={})
+        def run_case(self, handle, case, meta):
+            value = self.scores[case['id']]
+            return CaseResult(case['id'], value == 1.0, {'score': value})
+        def teardown(self, handle): pass
+
+    ids = ('dev', 'hidden1', 'hidden2', 'hidden3')
+    cases = [{'id': cid} for cid in ids]
+    with tempfile.TemporaryDirectory() as d:
+        for values in ((0.0,) * 4, (0.25, 0.5, 0.75, 1.0), (1.0,) * 4):
+            scores = dict(zip(ids, values))
+            # Missing/malformed reports must still fail the gate without changing case credit.
+            for claim in (False, True, 'missing', 'malformed', 'disabled'):
+                report_path = os.path.join(d, 'report.json')
+                if claim == 'missing':
+                    if os.path.exists(report_path):
+                        os.unlink(report_path)
+                else:
+                    with open(report_path, 'w') as f:
+                        f.write('{broken' if claim == 'malformed' else json.dumps(
+                            {'scenarios': [{'scenario_id': 'dev', 'pass': claim}]}))
+                meta = {'cases': cases, 'self_report': 'report.json',
+                        'self_report_cases': ['dev'], 'self_report_crosscheck': claim != 'disabled'}
+                with patch.object(runner, 'get_adapter', return_value=Adapter(scores)):
+                    rep, code = runner.evaluate(d, d, {'adapter': 'container'}, meta)
+                assert code == 0 and rep['score'] == sum(values) / len(values), rep
+                gate_ok = claim == 'disabled' or (type(claim) is bool and claim == (values[0] == 1.0))
+                assert rep['passed'] == (all(v == 1.0 for v in values) and gate_ok), rep
+                checks = [c for c in rep['checks'] if c['name'] == 'self_report_matches_engine']
+                if claim == 'disabled':
+                    assert not checks, rep
+                else:
+                    assert len(checks) == 1 and checks[0]['passed'] == gate_ok, rep
+
+        # Paradigm-specific checks retain their existing score contribution.
+        for static_passed, expected_score in ((False, .8), (True, 1.0)):
+            with patch.object(runner, 'get_adapter', return_value=Adapter(dict.fromkeys(ids, 1.0))):
+                rep, code = runner.evaluate(d, d, {'adapter': 'container'}, {'cases': cases},
+                    extra_checks=[lambda *args: [{'name': 'domain_check', 'passed': static_passed}]])
+            assert code == 0 and rep['score'] == expected_score, rep
+            assert rep['passed'] == static_passed, rep
+    print('✓ 自报核对只作通过门槛，不给空结果送分、不改变场景均分')
+
+
 def test_scorer_imports_pipeline_without_pythonpath():
     """数据仓里的任务（不在本仓目录树下）判分器 `import pipeline`：不设 PYTHONPATH 也得能判。
     回归：曾因子进程不带仓根，判分器 ModuleNotFoundError 退出码 1 → qc 记「引擎不可达」。
@@ -478,6 +531,7 @@ def main():
     test_invocation_rendering_and_scorer_signature()
     test_artifact_symlink_guard()
     test_fault_and_empty_cases()
+    test_self_report_gate_does_not_change_scores()
     test_scorer_imports_pipeline_without_pythonpath()
     test_docker_bin_fallback()
     test_run_candidate_deadlines()
