@@ -779,10 +779,7 @@ def _frontier_run(md, cur_ver, task=None):
             if entry["nRuns"] >= FRONT_MIN_RUNS:
                 ruler = codex_profile.verified_ruler(entry)
                 if ruler and tree_hash(Path(task.dir), task=True) == entry["taskSHA256"]:
-                    if ruler == codex_profile.VISION_RULER:
-                        # 视觉试测仅能提供推定，先查是否已存在正式的同版测量。
-                        pilot = (entry, "", ruler)
-                        break
+                    # Signed Codex vision is now a formal ruler (VISION_RULER).
                     return entry, "", ruler
     whys = []
     if not codex_ok:
@@ -849,7 +846,7 @@ def _external_hedge(entries, front_ver=None):
 
     已登记标尺的 Codex 测量算有校准、不再提示；签名核验不通过时 front_ver 为 None，
     也落回这里。"""
-    registered = {reg["ruler"] for reg in codex_profile.QUALIFIED.values()}
+    registered = {reg["ruler"] for reg in codex_profile.QUALIFIED.values()} | {codex_profile.VISION_RULER}
     ext = [(n, e) for n, e in entries if e and _is_external(e)
            and not (n == "前沿档" and codex_profile.profile_of(e) in codex_profile.QUALIFIED
                     and front_ver in registered)]

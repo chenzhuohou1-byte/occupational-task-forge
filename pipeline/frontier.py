@@ -34,9 +34,12 @@ def not_for_grading(entry):
 def not_for_card(entry):
     # Read provisional vision evidence on existing cards for review only.
     # A trial must not update the tier or move the task between dataset splits.
-    return (not_for_grading(entry) or
-            (codex_profile.profile_of(entry) and codex_profile.has_vision(entry)) or
-            codex_profile.is_legacy(entry))
+    if not_for_grading(entry) or codex_profile.is_legacy(entry):
+        return True
+    if codex_profile.profile_of(entry) and codex_profile.has_vision(entry):
+        # Formal signed Codex vision is writable; unsigned vision remains pilot-only.
+        return not codex_profile.formal_vision(entry)
+    return False
 
 
 def screen(rows, policy):

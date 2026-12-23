@@ -62,7 +62,8 @@ QUALIFIED = {
 }
 # 看图预算暂不登记进 QUALIFIED：签名可验，但只标试测，qc 会降推定；等锚点对齐/契约准入
 # 后再决定是否转正。旧 `codex-macos-sci-vision-v1` 别名只用于回放既有 campaign。
-VISION_RULER = "codex-frontier-vision-pilot"
+VISION_RULER = "codex-frontier-vision-v1"
+VISION_PILOT_RULER = "codex-frontier-vision-pilot"
 
 
 def digest(value):
@@ -119,6 +120,12 @@ def has_vision(entry):
     """这条测量是否在看图预算下跑的（证据仍要看每轮 `vision` 摘要）。"""
     value = entry.get("budget")
     return isinstance(value, dict) and isinstance(value.get("vision"), dict)
+
+def formal_vision(entry):
+    """Codex 视觉正式标尺：同一 PROFILE、vision 预算、且已签名。
+    未签名仍按 pilot 处理，避免把试测噪声写入 measuredDifficulty。"""
+    return (profile_of(entry) == PROFILE and has_vision(entry)
+            and isinstance(entry.get("signature"), str) and bool(entry["signature"]))
 
 
 def _row_vision_ok(row):
