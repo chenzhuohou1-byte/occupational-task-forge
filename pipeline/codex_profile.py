@@ -60,10 +60,9 @@ QUALIFIED = {
         },
     },
 }
-# 看图预算暂不登记进 QUALIFIED：签名可验，但只标试测，qc 会降推定；等锚点对齐/契约准入
-# 后再决定是否转正。旧 `codex-macos-sci-vision-v1` 别名只用于回放既有 campaign。
+# 看图预算：已签名、10 轮、逐轮送达证据齐全的 Codex 视觉条目作为正式 ruler。
+# 未签名或旧 `codex-macos-sci-vision-v1` 别名仍只用于回放，不参与定级。
 VISION_RULER = "codex-frontier-vision-v1"
-VISION_PILOT_RULER = "codex-frontier-vision-pilot"
 
 
 def digest(value):

@@ -748,8 +748,8 @@ def _frontier_run(md, cur_ver, task=None):
 
     看图题（`visionRequired=true`）仍走同一个 Codex 前沿档，只是要求每条测量带逐轮的
     `vision` 送达证据（图像张数/路由/证据文件哈希）。只有文本预算的 Codex 测量不作数，
-    回落到它时按 §6.3 降推定并提示重测；看图预算本身也还没转正，验签只返回
-    `codex-frontier-vision-pilot`，由 `_external_hedge` 降推定。
+    回落到它时按 §6.3 降推定并提示重测；已签名、10 轮、逐轮证据齐全的 Codex 视觉
+    条目返回正式 `codex-frontier-vision-v1`，不再降推定。
 
     runtime：任务卡 `evaluation.runtime` 决定 Codex 考机环境。未登记或 `codex:false`
     的 runtime 不参与 Codex 定级（仍允许后面的网关标尺继续找测量），绝不回落到 sci-v3。"""
