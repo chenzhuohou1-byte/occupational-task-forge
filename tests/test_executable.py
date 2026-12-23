@@ -527,7 +527,224 @@ def test_artifact_symlink_guard():
     print("✓ 产物目录符号链接守卫（干净放行 / 逃逸拒判）")
 
 
+def _reference_fixture(root):
+    """Small generic manifest with nine required inputs and a trusted scorer."""
+    import json
+    from pathlib import Path
+
+    root = Path(root)
+    required = ['inputs/input%d.txt' % i for i in range(9)]
+    ids = ['first', 'last']
+    for cid in ids:
+        case = root / 'cases' / cid
+        (case / 'session' / 'inputs').mkdir(parents=True)
+        (case / 'expected.json').write_text('{"valid": true}', encoding='utf-8')
+        for name in required:
+            (case / 'session' / name).write_text('input', encoding='utf-8')
+    (root / 'manifest.json').write_text(json.dumps(ids), encoding='utf-8')
+    scorer = root / 'trusted.py'
+    scorer.write_text(
+        'def validate_expected(expected):\n'
+        '    return "missing valid" if "valid" not in expected else ""\n'
+        'def score_case(got, expected, session):\n'
+        '    return {"score": got["value"], "passed": got["value"] == 1,\n'
+        '            "hard_gate_failed": got.get("broken", False)}\n', encoding='utf-8')
+    (root / 'audit.py').write_text('print("candidate")', encoding='utf-8')
+    return {'cases_dir': str(root / 'cases'), 'host_scorer': str(scorer),
+            'cases_manifest': 'manifest.json', 'required_session_files': required,
+            'deliverable': 'audit.py'}
+
+
+def test_fault_without_score():
+    from unittest.mock import MagicMock, patch
+    from pipeline.executable.engines.base import EngineUnavailable
+
+    assert {'task_hard_gates', 'required_session_files', 'fault_without_score'} <= runner.CONTRACT_CAPABILITIES
+    assert runner._report(.123456)['score'] == .1235
+    assert 'score' not in runner._report(score=None, fault='broken', extra={'score': 1})
+    assert 'score' not in runner._report(extra={'fault': 'broken', 'score': 1})
+    with tempfile.TemporaryDirectory() as d:
+        adapter = MagicMock()
+        adapter.probe.side_effect = EngineUnavailable('offline')
+        with patch.object(runner, 'get_adapter', return_value=adapter):
+            rep, code = runner.evaluate(d, d, {'adapter': 'container'}, {'cases': ['rest']})
+        assert code == 2 and rep['fault'] == 'engine_unavailable: offline' and 'score' not in rep, rep
+        adapter.deploy.assert_not_called()
+        with patch.object(runner, 'get_adapter', side_effect=ValueError('unknown')):
+            rep, code = runner.evaluate(d, d, {'adapter': 'unknown'}, {})
+        assert code == 2 and 'score' not in rep, rep
+    print('✓ 故障响应不含 score，extra 不能重新注入，三项能力已声明')
+
+
+def test_required_session_files_preflight():
+    from pathlib import Path
+    from unittest.mock import MagicMock, patch
+
+    with tempfile.TemporaryDirectory() as d:
+        meta = _reference_fixture(d)
+        root = Path(d)
+        session = root / 'cases' / 'last' / 'session'
+        adapter = MagicMock()
+
+        def rejected(expected):
+            adapter.reset_mock()
+            with patch.object(runner, 'get_adapter', return_value=adapter):
+                rep, code = runner.evaluate(d, d, {'adapter': 'container'}, meta)
+            assert code == 2 and rep['fault'].startswith('reference_invalid: ') and 'score' not in rep, rep
+            assert expected in rep['fault'], rep
+            adapter.probe.assert_not_called()
+            adapter.deploy.assert_not_called()
+            adapter.run_case.assert_not_called()
+
+        for name in meta['required_session_files']:
+            path = session / name
+            path.unlink()
+            rejected(name)
+            path.write_bytes(b'')
+            rejected(name)
+            path.unlink()
+            path.mkdir()
+            rejected(name)
+            path.rmdir()
+            path.write_bytes(b'input')
+        for invalid in (None, [], 'input.txt', [1], [''], ['../escape'], ['/absolute'],
+                        ['inputs/../escape'], ['inputs//input0.txt'], ['inputs\\input0.txt']):
+            original = meta['required_session_files']
+            meta['required_session_files'] = invalid
+            rejected('required_session_files')
+            meta['required_session_files'] = original
+        path = session / meta['required_session_files'][0]
+        path.unlink()
+        path.symlink_to(root / 'audit.py')
+        rejected('符号链接')
+        path.unlink()
+        path.write_bytes(b'input')
+        with patch('pipeline.executable.engines.container.os.access', return_value=False):
+            rejected(meta['required_session_files'][0])
+        session.rename(session.with_name('saved'))
+        session.symlink_to(session.with_name('saved'), target_is_directory=True)
+        rejected('session')
+        session.unlink()
+        session.with_name('saved').rename(session)
+        case = session.parent
+        case.rename(case.with_name('saved'))
+        case.symlink_to(case.with_name('saved'), target_is_directory=True)
+        rejected('符号链接')
+        case.unlink()
+        case.with_name('saved').rename(case)
+        # The optional fourth argument and original three-argument API both work.
+        assert runner._validate_reference(meta['host_scorer'], root / 'cases', ['first', 'last']) == ''
+        assert runner._validate_reference(None, root / 'cases', ['first', 'last'], meta['required_session_files']) == ''
+        assert runner._validate_reference(None, None, ['rest']) == ''
+        for payload, diagnostic in (('{broken', '不可读'), ('[]', '结构非法'),
+                                    ('{}', '结构非法'), ('{"other": 1}', 'missing valid')):
+            (case / 'expected.json').write_text(payload, encoding='utf-8')
+            rejected(diagnostic)
+    print('✓ 九项会话输入逐项缺失/空/目录、坏配置、不可读及符号链接均在 probe 前拒绝')
+
+
+def test_container_preflight_and_task_hard_gates():
+    from pathlib import Path
+    from unittest.mock import patch
+    from pipeline.executable.engines import container as C
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        meta = _reference_fixture(d)
+        adapter = C.ContainerAdapter()
+        # A broken unselected directory must neither execute nor invalidate the manifest.
+        (root / 'cases' / 'unselected').mkdir()
+        calls = []
+
+        def execute(public, arts, artifact_dir, invocations, task_meta, cid, fsize):
+            calls.append(cid)
+            got = {'value': 1.0 if cid == 'first' else .5,
+                   'broken': task_meta.get('test_gate', False) and cid == 'last'}
+            return {'main': {'json': got}}, None
+
+        with patch.object(adapter, '_run_invocations', side_effect=execute):
+            missing = root / 'cases' / 'last' / 'session' / meta['required_session_files'][0]
+            missing.unlink()
+            for direct_meta in (meta, {k: v for k, v in meta.items() if k != 'host_scorer'}):
+                with patch.object(C.subprocess, 'run') as candidate_run:
+                    try:
+                        adapter.deploy(d, direct_meta)
+                    except C.EngineUnavailable as exc:
+                        assert 'last' in str(exc) and meta['required_session_files'][0] in str(exc), exc
+                    else:
+                        raise AssertionError('direct adapter must preflight every selected session')
+                    candidate_run.assert_not_called()
+            assert not calls, calls
+            missing.write_bytes(b'input')
+            expected = root / 'cases' / 'last' / 'expected.json'
+            expected.write_text('{}', encoding='utf-8')
+            try:
+                adapter.deploy(d, meta)
+            except C.EngineUnavailable as exc:
+                assert 'expected.json 结构非法（last）' in str(exc), exc
+            else:
+                raise AssertionError('later invalid expected must fail before candidate execution')
+            assert not calls, calls
+            expected.write_text('{"valid": true}', encoding='utf-8')
+            result = adapter.deploy(d, meta)
+            assert calls == ['first', 'last'] and result.detail['ran_cases'] == 2, calls
+            calls.clear()
+            static = [lambda *args: [{'name': 'domain_check', 'passed': True}]]
+            for gate, score in ((False, .8333), (True, 0.0)):
+                with patch.object(runner, 'get_adapter', return_value=adapter), \
+                     patch.object(adapter, 'probe', return_value={}):
+                    rep, code = runner.evaluate(d, d, {'adapter': 'container'},
+                                                dict(meta, test_gate=gate), extra_checks=static)
+                assert code == 0 and rep['score'] == score and not rep['passed'] and not rep['fault'], rep
+                rows = {row['path']: row for row in rep['details']}
+                assert rows['case:first']['score'] == 1.0 and not rows['case:first']['hard_gate_failed'], rep
+                assert rows['case:last']['score'] == .5 and rows['case:last']['hard_gate_failed'] is gate, rep
+            # A trusted hard gate also overrides a contradictory passed=True/score=1 record.
+            with patch.object(adapter, '_run_invocations', return_value=(
+                    {'main': {'json': {'value': 1.0, 'broken': True}}}, None)), \
+                 patch.object(runner, 'get_adapter', return_value=adapter), \
+                 patch.object(adapter, 'probe', return_value={}):
+                rep, code = runner.evaluate(d, d, {'adapter': 'container'}, meta, extra_checks=static)
+            assert code == 0 and rep['score'] == 0 and not rep['passed'], rep
+    print('✓ 容器仅跑清单内场景；直接调用也全量预检；任一硬闸强制整题零分并留档部分分')
+
+
+def test_collection_json_gate_opt_in():
+    from subprocess import CompletedProcess
+    from unittest.mock import patch
+    from pipeline.executable.engines import container as C
+
+    adapter = C.ContainerAdapter()
+
+    def docker(cmd, **kwargs):
+        if 'stdout' in kwargs:
+            kwargs['stdout'].write(b'{broken')
+        return CompletedProcess(cmd, 0)
+
+    with tempfile.TemporaryDirectory() as d, patch.object(C.subprocess, 'run', side_effect=docker):
+        for enabled in (False, True):
+            runs, record = adapter._run_invocations(d, None, None, C.DEFAULT_INVOCATIONS,
+                {'collection_hard_gate': enabled}, 'case', 1024)
+            if enabled:
+                assert record['hard_gate_failed'] is True and record['score'] == 0, record
+            else:
+                assert record is None and runs['main']['json'] is None, (runs, record)
+    # Also cover invalid JSON detected in deploy, without a real Docker invocation.
+    with tempfile.TemporaryDirectory() as d:
+        meta = _reference_fixture(d)
+        with patch.object(adapter, '_run_invocations', return_value=({'main': {'json': None}}, None)):
+            for enabled in (False, True):
+                result = adapter.deploy(d, dict(meta, collection_hard_gate=enabled))
+                cr = adapter.run_case(result.handle, 'first', meta)
+                assert not cr.passed and cr.detail['hard_gate_failed'] is enabled, cr
+    print('✓ 候选非法 JSON 仅对 collection_hard_gate=true 启用整题硬闸，缺省行为保留')
+
+
 def main():
+    test_fault_without_score()
+    test_required_session_files_preflight()
+    test_container_preflight_and_task_hard_gates()
+    test_collection_json_gate_opt_in()
     test_invocation_rendering_and_scorer_signature()
     test_artifact_symlink_guard()
     test_fault_and_empty_cases()

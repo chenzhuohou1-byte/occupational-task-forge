@@ -102,6 +102,112 @@ def _call_scorer(module, got, expected, session, runs, artifacts):
     return module.score_case(got, expected, session, **kwargs)
 
 
+_UNSET = object()
+
+
+def _selected_case_ids(task_meta, cases_dir):
+    """Use the manifest/list when supplied; retain legacy directory discovery."""
+    if not cases_dir:
+        raise EngineUnavailable("cases 目录缺失：%s" % cases_dir)
+    root = Path(cases_dir)
+    cases = task_meta.get("cases")
+    if "cases_manifest" in task_meta:
+        try:
+            manifest = (root.parent / task_meta["cases_manifest"]).resolve()
+            if not manifest.is_relative_to(root.parent.resolve()):
+                raise ValueError("cases 清单越出参考目录")
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            cases = doc["scenarios"] if isinstance(doc, dict) and "scenarios" in doc else doc
+        except Exception as exc:  # noqa: BLE001
+            raise EngineUnavailable("cases 清单不可读：%s" % exc) from exc
+    elif "cases" not in task_meta:
+        if not root.is_dir():
+            raise EngineUnavailable("cases 目录缺失：%s" % root)
+        cases = [p.name for p in sorted(root.iterdir()) if p.is_dir()]
+    if not isinstance(cases, list) or not cases:
+        raise EngineUnavailable("cases 必须是非空列表")
+    return [c.get("id") if isinstance(c, dict) else c for c in cases]
+
+
+def _preflight_reference(scorer, cases_dir, ids, required_session_files=_UNSET,
+                         require_session=False):
+    """Validate every selected reference before execution; shared with runner."""
+    required = []
+    if required_session_files is not _UNSET:
+        if not isinstance(required_session_files, list) or not required_session_files:
+            raise EngineUnavailable("required_session_files 必须是非空相对路径列表")
+        for name in required_session_files:
+            if (not isinstance(name, str) or not name.strip() or "\\" in name
+                    or "\x00" in name or Path(name).is_absolute()
+                    or any(p in ("", ".", "..") for p in name.split("/"))):
+                raise EngineUnavailable("required_session_files 含非法相对路径：%r" % (name,))
+            required.append(name)
+    if not scorer and cases_dir is None and required_session_files is _UNSET:
+        return None, []  # REST scenarios need no local resources.
+    if cases_dir is None:
+        raise EngineUnavailable("cases 目录缺失：None")
+    root = Path(cases_dir)
+    if not root.is_dir() or root.is_symlink():
+        raise EngineUnavailable("cases 目录缺失或是符号链接：%s" % root)
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(cid, str) or not cid or cid in (".", "..")
+                   or "/" in cid or "\\" in cid or "\x00" in cid for cid in ids)
+            or len(set(ids)) != len(ids)):
+        raise EngineUnavailable("文件型 cases id 必须是非空且唯一的目录名")
+    module = None
+    if scorer:
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location("trusted_host_scorer", scorer)
+            if spec is None or spec.loader is None:
+                raise ValueError(str(scorer))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception as exc:  # noqa: BLE001
+            raise EngineUnavailable("可信判分器不可加载：%s" % exc) from exc
+    check = getattr(module, "validate_expected", None)
+    selected = []
+    for cid in ids:
+        case = root / cid
+        if not case.is_dir() or case.is_symlink():
+            raise EngineUnavailable("cases 清单中的场景不存在或是符号链接：%s" % cid)
+        expected = None
+        if scorer:
+            try:
+                expected = json.loads((case / "expected.json").read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                raise EngineUnavailable("expected.json 不可读（%s）：%s" % (cid, exc)) from exc
+            if not isinstance(expected, dict) or not expected:
+                raise EngineUnavailable("expected.json 结构非法（%s）：须是非空对象" % cid)
+            if callable(check):
+                try:
+                    reason = check(expected)
+                except Exception as exc:  # noqa: BLE001
+                    raise EngineUnavailable("validate_expected 崩溃（%s）：%r" % (cid, exc)) from exc
+                if reason:
+                    raise EngineUnavailable("expected.json 结构非法（%s）：%s" % (cid, reason))
+        if require_session or required_session_files is not _UNSET:
+            session = case / "session"
+            if not session.is_dir() or session.is_symlink():
+                raise EngineUnavailable("session 缺失或是符号链接（%s）" % cid)
+            try:
+                if any(p.is_symlink() for p in session.rglob("*")):
+                    raise EngineUnavailable("session 含符号链接（%s）" % cid)
+                for name in required:
+                    path = session / name
+                    if not path.resolve().is_relative_to(session.resolve()):
+                        raise EngineUnavailable("required_session_files 路径越界（%s）：%s" % (cid, name))
+                    if not path.is_file() or not os.access(path, os.R_OK):
+                        raise OSError("不是可读文件：%s" % name)
+                    with path.open("rb") as stream:
+                        if not stream.read(1):
+                            raise OSError("文件为空：%s" % name)
+            except OSError as exc:
+                raise EngineUnavailable("session 文件不可读（%s）：%s" % (cid, exc)) from exc
+        selected.append((case, expected))
+    return module, selected
+
+
 class ContainerAdapter(EngineAdapter):
     name = "container"
 
@@ -130,6 +236,10 @@ class ContainerAdapter(EngineAdapter):
         """
         if task_meta.get("host_scorer"):
             return self._deploy_host_scored(output_dir, task_meta)
+        if "required_session_files" in task_meta:
+            cases_dir = task_meta.get("cases_dir")
+            _preflight_reference(None, cases_dir, _selected_case_ids(task_meta, cases_dir),
+                                 task_meta["required_session_files"])
         deliver = task_meta.get("deliverable", "audit.py")
         sol = os.path.join(output_dir, deliver)
         if not os.path.isfile(sol):
@@ -180,21 +290,16 @@ class ContainerAdapter(EngineAdapter):
              （参数模板 {session}/{out}/{case}，考生看不到清单），`task_meta.artifact_dir`
              给一个容器内可写目录名，跑完由宿主侧 scorer 对产物跑隐藏校验。
         """
-        import importlib.util
-        from pathlib import Path
-        import uuid
+        cases_dir = task_meta.get("cases_dir")
+        ids = _selected_case_ids(task_meta, cases_dir)
+        module, selected = _preflight_reference(
+            task_meta["host_scorer"], cases_dir, ids,
+            task_meta.get("required_session_files", _UNSET), require_session=True)
 
         deliver = task_meta.get("deliverable", "audit.py")
         sol = Path(output_dir) / deliver
         if not sol.is_file() or sol.is_symlink():
             return DeployResult(False, detail={"error": "缺交付或交付是符号链接"})
-        cases_dir = Path(task_meta["cases_dir"])
-        scorer_path = Path(task_meta["host_scorer"])
-        if not cases_dir.is_dir() or not scorer_path.is_file():
-            raise EngineUnavailable("宿主判分资源缺失")
-        spec = importlib.util.spec_from_file_location("trusted_host_scorer", scorer_path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
         invocations = task_meta.get("invocations") or DEFAULT_INVOCATIONS
         if not isinstance(invocations, list) or not all(
                 isinstance(i, dict) and i.get("args") for i in invocations):
@@ -203,13 +308,8 @@ class ContainerAdapter(EngineAdapter):
         fsize = int(task_meta.get("max_artifact_bytes", 1048576))
         # 不执行候选 import；仅导入作者控制的可信 scorer。
         by_case = {}
-        for case in sorted(cases_dir.iterdir()):
-            if not case.is_dir():
-                continue
-            expected = json.loads((case / "expected.json").read_text())
+        for case, expected in selected:
             session = case / "session"
-            if not session.is_dir() or any(p.is_symlink() for p in session.rglob('*')):
-                raise EngineUnavailable("session 缺失或含符号链接")
             with tempfile.TemporaryDirectory(prefix="exec_public_") as work:
                 public = Path(work)
                 shutil.copytree(session, public / 'session')
@@ -238,7 +338,8 @@ class ContainerAdapter(EngineAdapter):
                     first = next((r for r in runs.values() if r.get("json") is not None), None)
                     got = first["json"] if first else None
                     if got is None and not artifact_dirname:
-                        record = {'score': 0.0, 'passed': False, 'err': '候选未输出合法 JSON'}
+                        record = {'score': 0.0, 'passed': False, 'err': '候选未输出合法 JSON',
+                                  'hard_gate_failed': task_meta.get('collection_hard_gate') is True}
                     else:
                         record = _call_scorer(module, got, expected, str(session),
                                               runs, str(arts) if arts else None)
@@ -293,6 +394,9 @@ class ContainerAdapter(EngineAdapter):
                     try:
                         parsed = json.loads(raw)
                     except (ValueError, UnicodeError):
+                        if task_meta.get('collection_hard_gate') is True:
+                            return runs, {'score': 0.0, 'passed': False, 'hard_gate_failed': True,
+                                          'err': '候选调用 %s 未输出合法 JSON' % inv.get("name")}
                         parsed = None
                     runs[inv.get("name") or str(len(runs))] = {
                         "json": parsed, "stdout": raw[:4096].decode(errors='replace'),
@@ -311,7 +415,9 @@ class ContainerAdapter(EngineAdapter):
         if rec is None:
             return CaseResult(cid, False, {"reasons": ["容器未产出该 case 结果"]})
         return CaseResult(cid, bool(rec.get("passed")),
-                          {"score": rec.get("score"), "err": rec.get("err"),
+                          {"score": rec.get("score", float(bool(rec.get("passed")))),
+                           "err": rec.get("err"), "reasons": rec.get("reasons"),
+                           "hard_gate_failed": rec.get("hard_gate_failed") is True,
                            "info": rec.get("info")})
 
     def teardown(self, handle):
