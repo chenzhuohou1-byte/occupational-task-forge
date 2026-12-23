@@ -17,6 +17,13 @@ from pathlib import Path
 
 from .engines import get_adapter
 from .engines.base import EngineUnavailable
+from .engines.container import _UNSET, _preflight_reference
+
+# 供任务薄壳显式拒绝不兼容框架，避免旧聚合公式或旧自报范围污染测量。
+CONTRACT_CAPABILITIES = frozenset({
+    "scoped_self_report", "self_report_gate_only", "reference_validation",
+    "task_hard_gates", "required_session_files", "fault_without_score",
+})
 
 
 def _load_json(path):
@@ -27,12 +34,57 @@ def _load_json(path):
 
 
 def _report(score=0.0, passed=False, errors=None, details=None, fault="", extra=None):
-    rep = {"score": round(float(score), 4), "passed": bool(passed),
-           "errors": list(errors or []), "details": list(details or []),
-           "fault": fault}
+    rep = {"passed": bool(passed), "errors": list(errors or []),
+           "details": list(details or []), "fault": fault}
+    if not fault:
+        rep["score"] = round(float(score), 4)
     if extra:
         rep.update(extra)
+    if fault or rep.get("fault"):
+        rep.pop("score", None)
     return rep
+
+
+def _reference_files(reference_dir, task_meta):
+    """解析本次实际评测的 cases 清单，并把 expected 目录固定到 reference_dir。"""
+    ref = Path(reference_dir).resolve()
+    # REST 场景可直接携带断言，无需本地 cases；文件型任务始终绑定本次参考目录，
+    # 即使该目录不存在也不能保留 task_meta 中的默认路径。
+    cases_dir = ref / "cases" if (task_meta.get("cases_dir") or task_meta.get("host_scorer")
+                                  or "required_session_files" in task_meta) else None
+    manifest_name = task_meta.get("cases_manifest")
+    if manifest_name:
+        if not isinstance(manifest_name, str):
+            raise EngineUnavailable("cases_manifest 必须是路径字符串")
+        manifest = (ref / manifest_name).resolve()
+        try:
+            manifest.relative_to(ref)
+        except ValueError:
+            raise EngineUnavailable("cases 清单越出参考目录：%s" % manifest)
+        doc, err = _load_json(manifest)
+        if err:
+            raise EngineUnavailable("cases 清单不可读：%s" % err)
+        cases = doc["scenarios"] if isinstance(doc, dict) and "scenarios" in doc else doc
+    else:
+        cases = task_meta.get("cases") or []
+    if not isinstance(cases, list) or not cases:
+        raise EngineUnavailable("cases 必须是非空列表")
+    ids = [c.get("id") if isinstance(c, dict) else c for c in cases]
+    if any(not isinstance(cid, str) or not cid for cid in ids) or len(set(ids)) != len(ids):
+        raise EngineUnavailable("cases id 必须非空且唯一")
+    if cases_dir is not None:
+        if any(cid in (".", "..") or "/" in cid or "\\" in cid for cid in ids):
+            raise EngineUnavailable("文件型 cases id 必须是目录名")
+    return cases, cases_dir, ids
+
+
+def _validate_reference(scorer, cases_dir, ids, required_session_files=_UNSET):
+    """参考答案/会话自检（坏题 → 评测故障），兼容原三参数调用。"""
+    try:
+        _preflight_reference(scorer, cases_dir, ids, required_session_files)
+    except EngineUnavailable as exc:
+        return str(exc)
+    return ""
 
 
 def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None):
@@ -56,6 +108,21 @@ def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None
         checks.append({"name": name, "passed": bool(ok), "detail": detail})
         return ok
 
+    # ---- 解析并绑定本次 reference_dir；expected 只能从该目录读取 ----
+    try:
+        cases, cases_dir, ids = _reference_files(reference_dir, task_meta)
+    except EngineUnavailable as exc:
+        return _report(fault="reference_invalid: " + str(exc), extra={"checks": checks}), 2
+    task_meta = dict(task_meta)
+    task_meta["cases"] = cases
+    if cases_dir is not None:
+        task_meta["cases_dir"] = str(cases_dir)
+    task_meta.pop("cases_manifest", None)
+    ref_err = _validate_reference(task_meta.get("host_scorer"), cases_dir, ids,
+                                  task_meta.get("required_session_files", _UNSET))
+    if ref_err:
+        return _report(fault="reference_invalid: " + ref_err, extra={"checks": checks}), 2
+
     # ---- 交付齐全（agent 侧）----
     required = task_meta.get("required_deliverables") or [task_meta.get("deliverable")]
     required = [f for f in required if f]
@@ -70,24 +137,6 @@ def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None
             checks.extend(fn(output_dir, task_meta))
         except Exception as exc:  # noqa: BLE001
             return _report(fault="范式静态检查崩溃：%s" % exc, extra={"checks": checks}), 2
-
-    # ---- 读 cases（reference）----
-    cases_manifest = task_meta.get("cases_manifest")
-    if cases_manifest:
-        doc, err = _load_json(os.path.join(reference_dir, cases_manifest)
-                              if not os.path.isabs(cases_manifest) else cases_manifest)
-        if err:
-            return _report(fault="cases 清单不可读：%s" % err, extra={"checks": checks}), 2
-        cases = doc["scenarios"] if isinstance(doc, dict) and "scenarios" in doc else doc
-    else:
-        cases = task_meta.get("cases") or []
-
-    # 空/损坏的评测清单属于坏题，不能因 all([]) 被当作满分。
-    if not isinstance(cases, list) or not cases:
-        return _report(fault="cases 必须是非空列表"), 2
-    ids = [c.get("id") if isinstance(c, dict) else c for c in cases]
-    if any(not isinstance(cid, str) or not cid for cid in ids) or len(set(ids)) != len(ids):
-        return _report(fault="cases id 必须非空且唯一"), 2
 
     # ---- 真实工具链执行 ----
     try:
@@ -108,6 +157,8 @@ def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None
             cr = adapter.run_case(handle, case, task_meta)
             case_results.append(cr)
             details.append({"path": "case:" + cid, "passed": cr.passed,
+                            "score": float(cr.detail.get("score", float(cr.passed))),
+                            "hard_gate_failed": cr.detail.get("hard_gate_failed") is True,
                             "detail": cr.detail.get("reasons") or cr.detail.get("err") or "",
                             # 判分器算出的分节分量/诊断（如 executable 的 info.components）原样留档：
                             # 分数只是加权汇总，落盘分量才能回答「失分落在哪一节」（评审 11-16 要求）。
@@ -142,8 +193,9 @@ def evaluate(output_dir, reference_dir, engine_cfg, task_meta, extra_checks=None
                                           "self_report_matches_engine")]
     case_scores = [float(c.detail.get("score", float(c.passed))) for c in case_results]
     scores = [float(x) for x in scored_checks] + case_scores
-    score = 0.0 if not deploy_ok else sum(scores) / max(1, len(scores))
-    passed = deploy_ok and all(booleans) and not missing
+    hard_gate_failed = any(c.detail.get("hard_gate_failed") is True for c in case_results)
+    score = 0.0 if not deploy_ok or hard_gate_failed else sum(scores) / max(1, len(scores))
+    passed = deploy_ok and not hard_gate_failed and all(booleans) and not missing
     errors = [c["name"] for c in checks if not c["passed"]] + \
              ["case:" + cid for cid, ok in engine_pass.items() if not ok]
     return _report(score, passed, errors, details,
