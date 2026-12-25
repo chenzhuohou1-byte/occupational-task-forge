@@ -42,6 +42,57 @@
       "prompt": "Python 3.12，含 NumPy、SciPy、pandas、RDKit、Pinocchio、GeoPandas、pyproj、openpyxl",
       "codex": true
     },
+    "macos-arm64-py3.12-pdf-v1": {
+      "platform": "darwin-arm64",
+      "python": "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12",
+      "version": "3.12.14",
+      "venv": "~/ale-runtime/py312-pdf",
+      "lock": "runtime/examinee-pdf/requirements-pdf-macos.txt",
+      "probe": {
+        "packages": {
+          "numpy": "2.5.4",
+          "scipy": "1.18.1",
+          "pandas": "3.0.6",
+          "pin": "4.1.0",
+          "rdkit": "2026.9.1",
+          "geopandas": "1.2.0",
+          "shapely": "2.2.0",
+          "pyproj": "3.8.0",
+          "pyogrio": "0.13.0",
+          "openpyxl": "3.1.5",
+          "Pillow": "13.0.0",
+          "pymupdf": "2.3"
+        },
+        "prelude": [
+          "from rdkit import Chem",
+          "import pymupdf",
+          "doc = pymupdf.open()",
+          "page = doc.new_page(width=200, height=100)",
+          "page.insert_text((10, 50), 'probe')",
+          "doc.save('_scratch/probe.pdf')",
+          "pix = pymupdf.open('_scratch/probe.pdf')[0].get_pixmap(dpi=72)"
+        ],
+        "imports": [
+          "geopandas",
+          "pyogrio",
+          "pyproj",
+          "openpyxl",
+          "pinocchio",
+          "scipy.optimize",
+          "pandas",
+          "PIL",
+          "pymupdf"
+        ],
+        "asserts": [
+          "Chem.MolFromSmiles('CC').GetNumAtoms() == 2",
+          "pyproj.CRS.from_epsg(4326).is_geographic and pinocchio.SE3.Identity().isIdentity()",
+          "(pix.width, pix.height) == (200, 100)"
+        ],
+        "marker": "ALE-PDF-V1-READY"
+      },
+      "prompt": "Python 3.12，含 sci-v3 全部包，另含 Pillow 与 PyMuPDF（import pymupdf：可把 input/ 里的 PDF 逐页渲染成 PNG）",
+      "codex": true
+    },
     "macos-arm64-py3.12-bio-leiden-v1": {
       "platform": "darwin-arm64",
       "python": "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3.12",

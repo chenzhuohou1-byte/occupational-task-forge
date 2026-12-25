@@ -1,0 +1,12 @@
+# 叠在 runtime/examinee/requirements.txt（sci-v3）之上的 PDF 渲染依赖，版本钉死。
+# = `pymupdf==2.3` 及它声明的全部依赖（2026-12-25 由 ~/ale-runtime/py312-pdf 的 uv pip freeze 得出），
+# 与 macOS 的 runtime/examinee-pdf/requirements-pdf-macos.txt 中对应行一致。
+# 改这张表就要升镜像 tag 与 runtime tag；旧测量不可比。
+flatbuffers==26.12.11
+onnxruntime==1.32.0
+protobuf==7.37.1
+psutil==7.2.2
+pymupdf-layout==2.3
+pymupdf4llm==2.3
+pymupdf==2.3
+tabulate==0.10.0
