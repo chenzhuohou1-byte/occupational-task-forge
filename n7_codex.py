@@ -425,7 +425,9 @@ def exam_prompt(task, vision=None, spec=None):
     # 看图题：同一个前沿档，预算多一个内置 view_image。它只有 path，没有 crop，也不缩长边；
     # 题面里的 run_python / crop 参数在这个考场不存在，所以按预算改写这一段，不改题面本身。
     swap = ("看图用内置 view_image（参数只有 path；input/、output/、_scratch/ 下的图片都可读，"
-            "原图按原尺寸直传，不缩长边，也没有 crop 参数）。需要裁剪或放大时，先用 "
+            "原图按原尺寸直传，不缩长边，也没有 crop 参数）。path 必须是绝对路径——相对路径会被解析到"
+            "系统临时目录而找不到文件（2026-12-25 试测首轮前两次看图即因此失败）；工作目录的绝对路径可在 shell 里用 pwd 获取。"
+            "需要裁剪或放大时，先用 "
             "software/python3 + Pillow 把局部写到 _scratch/，再对裁好的文件调用 view_image。"
             "算术与像素处理一律用 software/python3。\n")
     if codex_linux.enabled(spec):
