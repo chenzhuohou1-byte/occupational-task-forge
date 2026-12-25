@@ -270,7 +270,7 @@ class CodexN7(unittest.TestCase):
         for tag in ("macos-arm64-py3.12-sci-v3", "macos-arm64-py3.12-ext-v3",
                     "macos-arm64-py3.12-bio-v2", "macos-arm64-py3.12-office-v1",
                     "macos-arm64-py3.12-power-v4", "macos-arm64-py3.11-neuro-v1",
-                    "macos-arm64-py3.11-medical-v1"):
+                    "macos-arm64-py3.11-medical-v1", "macos-arm64-py3.12-pdf-v1"):
             self.assertTrue(codex_runtime.codex_ok(tag), tag)
         self.assertFalse(codex_runtime.codex_ok("examinee-qgis"))
         self.task.card["evaluation"]["runtime"] = "macos-arm64-py3.12-ext-v3"
@@ -401,7 +401,7 @@ class CodexN7(unittest.TestCase):
         tags = ("macos-arm64-py3.12-sci-v3", "macos-arm64-py3.12-bio-v2",
                 "macos-arm64-py3.12-ext-v3", "macos-arm64-py3.12-office-v1",
                 "macos-arm64-py3.12-power-v4", "macos-arm64-py3.11-neuro-v1",
-                "macos-arm64-py3.11-medical-v1")
+                "macos-arm64-py3.11-medical-v1", "macos-arm64-py3.12-pdf-v1")
         for tag in tags:
             marker = codex_runtime.get(tag)["probe"]["marker"]
             events = copy.deepcopy(self.events)
