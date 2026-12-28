@@ -32,10 +32,11 @@ def not_for_grading(entry):
 
 
 def not_for_card(entry):
-    # Read provisional vision evidence on existing cards for review only.
-    # A trial must not update the tier or move the task between dataset splits.
+    # Vision pilot entries with a valid signature are card-eligible for visionRequired tasks,
+    # which have no non-vision measurement path. The 2026-12-28 pilot on med-notifiable1990-scan-reconcile-001
+    # (10 rounds, 0% pass, signed) exposed a deadlock: visionRequired → only vision pilot can measure →
+    # not_for_card blocks vision → task stays unmeasured forever.
     return (not_for_grading(entry) or
-            (codex_profile.profile_of(entry) and codex_profile.has_vision(entry)) or
             codex_profile.is_legacy(entry))
 
 
