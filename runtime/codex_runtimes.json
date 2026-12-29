@@ -19,10 +19,17 @@
           "shapely": "2.2.0",
           "pyproj": "3.8.0",
           "pyogrio": "0.13.0",
-          "openpyxl": "3.1.5"
+          "openpyxl": "3.1.5",
+          "Pillow": "13.0.0"
         },
         "prelude": [
-          "from rdkit import Chem"
+          "from rdkit import Chem",
+          "from io import BytesIO",
+          "from PIL import Image",
+          "png_buffer = BytesIO()",
+          "Image.new('RGB', (4, 4), (17, 34, 51)).save(png_buffer, format='PNG')",
+          "png_buffer.seek(0)",
+          "cropped_image = Image.open(png_buffer).crop((1, 1, 3, 3))"
         ],
         "imports": [
           "geopandas",
@@ -35,7 +42,8 @@
         ],
         "asserts": [
           "Chem.MolFromSmiles('CC').GetNumAtoms() == 2",
-          "pyproj.CRS.from_epsg(4326).is_geographic and pinocchio.SE3.Identity().isIdentity()"
+          "pyproj.CRS.from_epsg(4326).is_geographic and pinocchio.SE3.Identity().isIdentity()",
+          "cropped_image.size == (2, 2) and cropped_image.getpixel((0, 0)) == (17, 34, 51)"
         ],
         "marker": "ALE-SCI-V3-READY"
       },
