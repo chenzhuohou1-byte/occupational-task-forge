@@ -20,6 +20,7 @@ N7_RUNS（2026-10-30 起）＝要凑够的**有效跑**数：某槽位补跑 N7_
 就放弃、不算有效跑，另开槽位补；放弃数达 N7_MAX_ABANDONED（默认 max(3, N7_RUNS)）就停、
 结果标 _partial、退出码 3。续跑（N7_RESUME=1）自动把旧文件里放弃的槽位补齐。
 `--write-card` 只在凑够后回填，并按 qc.difficulty_tier 同时回填卡上 tier。
+签名看图试测使用 `--write-card --from` 复核原卷后仅存入元数据，不改 tier 或用途。
 结果 json 里 `_faults` 是每次测量故障的结构化记录，`_noise` 是协议噪声步数合计（只计数、不改解析）。
 
 门槛（§6.3）：便宜档 fullPassRate 必须 = 0；前沿档 ≤ 1/3。
@@ -336,6 +337,39 @@ def _resolve_selftest(cfg):
     print("[selftest] resolve_task：空/不存在/多重匹配均报错退出，唯一匹配命中", file=sys.stderr)
 
 
+def archive_vision(task, entry):
+    """只留存与本题同版的完整签名试测。原始签名保留，正式测量和用途不变。"""
+    from n7_codex import tree_hash
+    from pipeline import codex_runtime
+
+    path = Path(task.dir) / "task_card.json"
+    raw = path.read_text(encoding="utf-8")
+    card = json.loads(raw)
+    ev = card.get("evaluation") or {}
+    tag = codex_runtime.task_tag(card)
+    declared = ev.get("codexProfile")
+    if (ev.get("visionRequired") is not True or frontier.not_for_grading(entry)
+            or codex_profile.is_legacy(entry)
+            or (declared is not None and codex_profile.canonical(declared) != codex_profile.runtime_profile(tag))
+            or not codex_profile.valid_entry(entry, task.task_id, str(ev.get("scorerVersion")),
+                                             vision=True, runtime=tag)
+            or entry["nRuns"] < qc.FRONT_MIN_RUNS
+            or codex_profile.verified_ruler(entry) != codex_profile.VISION_RULER
+            or entry["taskSHA256"] != tree_hash(path.parent, task=True)):
+        raise ValueError("看图试测不可归档，请核对任务版本、运行环境、签名及逐轮证据")
+    meta = card.setdefault("元数据", {})
+    if not isinstance(meta, dict) or not isinstance(meta.setdefault("看图试测", []), list):
+        raise ValueError("元数据或看图试测格式不符，拒绝覆盖")
+    records = meta["看图试测"]
+    if entry in records:
+        return False, "看图试测已归档"
+    records.append(entry)
+    path.write_text(json.dumps(card, ensure_ascii=False, indent=2)
+                    + ("\n" if raw.endswith("\n") else ""), encoding="utf-8")
+    task.card = card
+    return True, "看图试测已存入元数据，定级和用途未变"
+
+
 def write_card(task, entry):
     """把一条测量 entry 追加进 task_card.measuredDifficulty（§6.2：每次测量追加一条），
     并按卡上全部测量重算 `tier` 写回（契约 §3：tier 由 measuredDifficulty 机器派生）。
@@ -634,7 +668,12 @@ def main():
         with open(sys.argv[i + 1], encoding="utf-8") as f:
             rep = json.load(f)
         entry = dict(rep["entry"])
-        if frontier.not_for_card(entry) or rep.get("_screen"):
+        # 只有签名看图报告可进入下方的原卷重放与归档分支。write_card 仍拒写试测。
+        archive = (codex_profile.has_vision(entry) and not frontier.not_for_grading(entry)
+                   and not codex_profile.is_legacy(entry)
+                   and entry.get("toolset") == codex_profile.TOOLSET
+                   and codex_profile.verified_ruler(entry) == codex_profile.VISION_RULER)
+        if (frontier.not_for_card(entry) and not archive) or rep.get("_screen"):
             sys.exit("试测或提前筛退结果不可回填")
         # 旧结果文件可能是 scorerVersion 修复前跑的（硬编码 "1.0"）。允许用
         # N7_SCORER_VERSION 显式重盖一次——必须人为确认"判分器真没改过"才该这么做，
@@ -649,6 +688,9 @@ def main():
                 verified["entry"]["signature"] = json.loads(signature_file.read_text())
             if rep != verified or forced or not complete_report(verified):
                 sys.exit("Codex 回填要求完整、可离线重判的同版本原始轮次")
+            if archive:
+                print(archive_vision(task, entry)[1], file=sys.stderr)
+                return
         if forced and str(entry.get("scorerVersion") or "") != forced:
             print("· 按 N7_SCORER_VERSION 把本条 scorerVersion 由 %r 重盖为 %r"
                   % (entry.get("scorerVersion"), forced), file=sys.stderr)

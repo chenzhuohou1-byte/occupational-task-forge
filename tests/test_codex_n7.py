@@ -64,6 +64,55 @@ class CodexN7(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.completed_thread(self.slot)
 
+    def test_signed_vision_archive_only(self):
+        path = Path(self.task.dir) / "task_card.json"
+        card = self.task.card
+        card["evaluation"]["visionRequired"] = True
+        card["tier"], card["用途"] = "L3", "测试集"
+        path.write_text(json.dumps(card, ensure_ascii=False))
+        before = copy.deepcopy(card)
+        digest = runner.tree_hash(path.parent, task=True)
+        seen = dict(images=1, routes={"view_image":1}, evidenceSHA256="a"*64)
+        rows = [dict(thread=str(i), passed=False, score=0.0, outputSHA256="b"*64, vision=seen)
+                for i in range(10)]
+        entry = dict(self.header, budget=profile.VISION_BUDGET, taskSHA256=digest,
+                     rounds=rows, nRuns=10, fullPassRate=0, meanScore=0)
+        del entry["requested"]
+        key = self.root / "signing-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        def sign(e):
+            sig = subprocess.check_output(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "ale-n7"],
+                                          input=profile.signable(e)).decode()
+            return dict(e, signature=sig)
+        reg = {profile.PROFILE: {"ruler":"test", "publicKeys":{"test":key.with_suffix(".pub").read_text()}}}
+        signed = sign(entry)
+        report = dict(task_id=self.task.task_id, entry=signed, _partial=False, _runsRequested=10)
+        runner.save(self.folder / "report.json", report)
+        runner.save(self.folder / "signature.json", signed["signature"])
+        with patch.dict(profile.QUALIFIED, reg):
+            for bad in (entry, dict(signed, measuredAt="changed"), sign(dict(entry, taskSHA256="d"*64)),
+                        sign(dict(entry, nRuns=1, rounds=rows[:1])), sign(dict(entry, pilot=True)),
+                        sign(dict(entry, scorerVersion="old"))):
+                with self.assertRaises(ValueError):
+                    n7_run.archive_vision(self.task, bad)
+            self.assertEqual(json.loads(path.read_text()), before)
+            with patch.object(sys, "argv", ["n7_run.py", "--write-card", "--from", str(self.folder / "report.json")]), \
+                 patch.object(n7_run, "resolve_task", return_value=self.task), \
+                 patch.object(runner, "replay", side_effect=lambda *_: copy.deepcopy(report)) as replay:
+                n7_run.main()
+                n7_run.main()
+                self.assertEqual(replay.call_count, 2)
+            after = json.loads(path.read_text())
+            self.assertEqual(after["元数据"].pop("看图试测"), [signed])
+            if "元数据" not in before:
+                self.assertEqual(after.pop("元数据"), {})
+            self.assertEqual(after, before)
+            self.assertEqual(runner.tree_hash(path.parent, task=True), digest)
+            after["evaluation"]["visionRequired"] = False
+            path.write_text(json.dumps(after))
+            with self.assertRaises(ValueError):
+                n7_run.archive_vision(self.task, sign(dict(entry, taskSHA256=runner.tree_hash(path.parent, task=True))))
+
     def test_selection(self):
         row = runner.judge(self.task, self.slot)
         self.assertFalse(row["passed"])

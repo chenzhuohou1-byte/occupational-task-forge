@@ -850,11 +850,11 @@ def _external_hedge(entries, front_ver=None):
     已登记标尺的 Codex 测量算有校准、不再提示；签名核验不通过时 front_ver 为 None，
     也落回这里。"""
     registered = {reg["ruler"] for reg in codex_profile.QUALIFIED.values()}
-    # visionRequired 的题只有看图试测一条测量路径；签名可验的看图标尺算已校准（2026-12-28）
-    registered.add(codex_profile.VISION_RULER)
     ext = [(n, e) for n, e in entries if e and _is_external(e)
            and not (n == "前沿档" and codex_profile.profile_of(e) in codex_profile.QUALIFIED
                     and front_ver in registered)]
+    if front_ver == codex_profile.VISION_RULER and any(n == "前沿档" for n, _ in ext):
+        return ["Codex 看图试测已验签，尚未完成标尺校准，仅供推定"]
     if any(codex_profile.profile_of(e) in codex_profile.QUALIFIED for _, e in ext):
         return ["Codex 试测：核对标尺锚点准入、任务运行环境声明、有效轮数及维护方签名"]
     if any(str(e.get("toolset")) == codex_profile.TOOLSET for _, e in ext):
