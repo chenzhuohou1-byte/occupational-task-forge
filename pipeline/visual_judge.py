@@ -21,6 +21,7 @@ import io
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from . import vision
@@ -72,20 +73,22 @@ def render(path, out_dir, dpi=110, max_pages=None, one_page_per_sheet=False):
             im.convert("RGB").save(str(target))
         return [target]
     if ext in OFFICE_EXTS:
-        pdf = out_dir / (path.stem + ".pdf")
         # 独立的 LibreOffice 配置目录：不依赖本机用户的 profile，也不让 soffice 写 ~/Library
         profile_dir = (out_dir / "lo-profile").resolve()
         _install_cjk_font(profile_dir)
-        profile = "-env:UserInstallation=file://" + str(profile_dir)
+        profile = "-env:UserInstallation=" + profile_dir.as_uri()
         target = "pdf"
         if one_page_per_sheet and ext in (".xlsx", ".ods", ".xls"):
             target = ('pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}')
-        r = subprocess.run([_soffice(), profile, "--headless", "--convert-to", target,
-                            "--outdir", str(out_dir), str(path)],
-                           capture_output=True, text=True, timeout=180)
-        if r.returncode or not pdf.is_file():
-            raise ValueError("soffice 转换失败（exit %d）：%s" % (r.returncode, (r.stderr or r.stdout)[-300:]))
-        return _pdf_pages(pdf, out_dir, dpi, max_pages)
+        # soffice 有时退出 0 却没有生成文件。用独立目录，避免复用上一份交付的 PDF。
+        with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+            pdf = Path(tmp) / (path.stem + ".pdf")
+            r = subprocess.run([_soffice(), profile, "--headless", "--convert-to", target,
+                                "--outdir", tmp, str(path.resolve())],
+                               capture_output=True, text=True, timeout=180)
+            if r.returncode or not pdf.is_file():
+                raise ValueError("soffice 转换失败（exit %d）：%s" % (r.returncode, (r.stderr or r.stdout)[-300:]))
+            return _pdf_pages(pdf, out_dir, dpi, max_pages)
     raise ValueError("不支持的交付物类型 %s（只收图片、PDF、DOCX/XLSX/PPTX）" % ext)
 
 
@@ -154,7 +157,7 @@ def ask(client, pages, questions, votes=3, max_side=1600):
 
     answers: [{"question", "yes", "votes": [true/false/None …], "invalid": 无效票数}]
     usage:   {"promptTokens", "completionTokens"} 供成本留证。
-    有效票不过半（模型答非所问、网关回空）时抛 ValueError，由判分器写成 fault。"""
+    YES、NO 都未获全部票数的严格多数（平票或无效票过多）时抛 ValueError，由判分器写成 fault。"""
     if not pages or not questions or votes < 1:
         raise ValueError("ask 需要 pages、questions 和 votes ≥ 1")
     answers, usage = [], {"promptTokens": 0, "completionTokens": 0}
@@ -168,7 +171,10 @@ def ask(client, pages, questions, votes=3, max_side=1600):
         valid = [b for b in ballots if b is not None]
         if len(valid) * 2 <= votes:
             raise ValueError("看图探针有效票不足多数（问题：%s；票：%s）" % (question, ballots))
-        answers.append({"question": question, "yes": sum(valid) * 2 > len(valid),
+        yes = sum(valid)
+        if max(yes, len(valid) - yes) * 2 <= votes:
+            raise ValueError("看图探针未形成多数（问题：%s；票：%s）" % (question, ballots))
+        answers.append({"question": question, "yes": yes * 2 > votes,
                         "votes": ballots, "invalid": len(ballots) - len(valid)})
     return answers, usage
 
@@ -189,7 +195,6 @@ def selftest():
         print("visual_judge 自测跳过：产线解释器没有 Pillow")
         return
     from PIL import Image
-    import tempfile
     assert (parse("YES"), parse(" no.\n"), parse("maybe"), parse("")) == (True, False, None, None)
     with tempfile.TemporaryDirectory(prefix="ale_vj_") as tmp:
         tmp = Path(tmp)
@@ -214,6 +219,13 @@ def selftest():
         assert blocks[1]["type"] == "image_url" and blocks[1]["image_url"]["url"].startswith("data:image/png;base64,")
         assert client.calls[0][1] == {"temperature": 0.0}
 
+        for replies in (["YES", "NO"], ["YES", "NO", ""], ["YES", "YES", "NO", "", ""]):
+            try:
+                ask(_Scripted(replies), pages, ["q"], votes=len(replies))
+            except ValueError as e:
+                assert "未形成多数" in str(e)
+            else:
+                raise AssertionError("平票或无多数不得记为考生失分")
         # 有效票不过半 → 故障，不猜
         try:
             ask(_Scripted(["MAYBE", "", "YES"]), pages, ["q"])

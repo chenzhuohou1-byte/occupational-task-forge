@@ -69,8 +69,8 @@
           "doc = pymupdf.open()",
           "page = doc.new_page(width=200, height=100)",
           "page.insert_text((10, 50), 'probe')",
-          "doc.save('_scratch/probe.pdf')",
-          "pix = pymupdf.open('_scratch/probe.pdf')[0].get_pixmap(dpi=72)"
+          "probe_pdf = pymupdf.open(stream=doc.tobytes(), filetype='pdf')",
+          "pix = probe_pdf[0].get_pixmap(dpi=72)"
         ],
         "imports": [
           "geopandas",

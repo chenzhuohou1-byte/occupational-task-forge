@@ -113,6 +113,20 @@ class VisionSwitch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'view_image'):
             simulate('4742', 'image')
 
+    def test_absolute_path_hint_and_legacy_replay(self):
+        with patch.object(runner, 'check_host'), patch.object(runner, 'run_slot', side_effect=self.archive), \
+             patch.object(runner, 'judge', return_value=self.row):
+            self.assertEqual(self.launch(), 0)
+            prompt = self.folder / "prompt.txt"
+            self.assertIn("绝对路径", prompt.read_text())
+            old = runner.exam_prompt(self.task, True, absolute_hint=False)
+            self.assertNotIn("绝对路径", old)
+            prompt.write_text(old)
+            self.assertEqual(runner.replay(self.task, self.folder), self.report())
+            prompt.write_text(old + "changed")
+            with self.assertRaisesRegex(ValueError, "exam prompt changed"):
+                runner.replay(self.task, self.folder)
+
     def test_vision_not_written(self):
         before = self.card.read_bytes()
         with patch.object(runner, 'check_host'), patch.object(runner, 'run_slot', side_effect=self.archive), \

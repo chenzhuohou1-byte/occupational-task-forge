@@ -403,7 +403,7 @@ def judge(task, slot):
     return {**row, "score": raw["score"], "passed": raw["passed"]}
 
 
-def exam_prompt(task, vision=None, spec=None):
+def exam_prompt(task, vision=None, spec=None, *, absolute_hint=True):
     if vision is None:
         vision = bool(task.card["evaluation"].get("visionRequired"))
     tag = codex_runtime.task_tag(task.card)
@@ -424,10 +424,9 @@ def exam_prompt(task, vision=None, spec=None):
         return head + task.card["prompt"] + "\n交付要求\n" + json.dumps(task.card.get("交付要求", {}), ensure_ascii=False)
     # 看图题：同一个前沿档，预算多一个内置 view_image。它只有 path，没有 crop，也不缩长边；
     # 题面里的 run_python / crop 参数在这个考场不存在，所以按预算改写这一段，不改题面本身。
+    hint = "path 必须是绝对路径——相对路径会被解析到系统临时目录而找不到文件（2026-12-25 试测首轮前两次看图即因此失败）；工作目录的绝对路径可在 shell 里用 pwd 获取。" if absolute_hint else ""
     swap = ("看图用内置 view_image（参数只有 path；input/、output/、_scratch/ 下的图片都可读，"
-            "原图按原尺寸直传，不缩长边，也没有 crop 参数）。path 必须是绝对路径——相对路径会被解析到"
-            "系统临时目录而找不到文件（2026-12-25 试测首轮前两次看图即因此失败）；工作目录的绝对路径可在 shell 里用 pwd 获取。"
-            "需要裁剪或放大时，先用 "
+            f"原图按原尺寸直传，不缩长边，也没有 crop 参数）。{hint}需要裁剪或放大时，先用 "
             "software/python3 + Pillow 把局部写到 _scratch/，再对裁好的文件调用 view_image。"
             "算术与像素处理一律用 software/python3。\n")
     if codex_linux.enabled(spec):
@@ -498,7 +497,10 @@ def replay(task, folder, name=frontier.LEGACY_CODEX, *, defer_judge=()):
             or (name == frontier.LEGACY_CODEX and not profile.matches(header, task.task_id, version, runtime=tag))
             or tree_hash(Path(task.dir), task=True) != header["taskSHA256"]):
         raise ValueError("task contents, scorer, runtime or candidate profile changed")
-    if (folder / "prompt.txt").read_text() != exam_prompt(task, vision, spec):
+    # 保存的考卷只能匹配现版提示，或看图题加入绝对路径说明前的完整原文。
+    recorded = (folder / "prompt.txt").read_text()
+    if recorded != exam_prompt(task, vision, spec) and not (
+            vision and recorded == exam_prompt(task, vision, spec, absolute_hint=False)):
         raise ValueError("exam prompt changed")
     rows, faults, pending = [], [], []
     for slot in sorted(folder.glob("round-*")):
